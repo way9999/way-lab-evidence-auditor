@@ -1,0 +1,340 @@
+"""Offline structural evidence audit. No network, execution of inputs, or truth certification."""
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+from collections import Counter
+import hashlib
+import json
+from pathlib import Path, PurePosixPath
+import re
+from urllib.parse import urlsplit
+
+
+def digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+class _Audit:
+    def __init__(self, root: Path):
+        self.root = root.resolve()
+        self.issues: list[dict] = []
+        self.files: dict[str, bytes | None] = {}
+        self.objects: dict[str, object] = {}
+        self.checked_quotes = 0
+        self.checked_data_points = 0
+        self.bound_paths: set[tuple[str, str]] = set()
+
+    def issue(self, code: str, location: str, detail: str, severity: str = 'error'):
+        self.issues.append(dict(code=code, severity=severity, location=location, detail=detail))
+
+    def path(self, name: object, location: str) -> Path | None:
+        if (not isinstance(name, str) or not name or '\\' in name or ':' in name
+                or PurePosixPath(name).is_absolute() or '..' in PurePosixPath(name).parts):
+            self.issue('unsafe_path', location, 'Expected a root-relative POSIX path without traversal')
+            return None
+        path = (self.root / name).resolve()
+        if not path.is_relative_to(self.root):
+            self.issue('unsafe_path', location, 'Resolved path leaves the audit root')
+            return None
+        return path
+
+    def read(self, name: object, location: str) -> bytes | None:
+        path = self.path(name, location)
+        if path is None:
+            return None
+        if name not in self.files:
+            try:
+                self.files[name] = path.read_bytes()
+            except OSError:
+                self.files[name] = None
+                self.issue('missing_file', location, f'Cannot read {name}')
+        return self.files[name]
+
+    def obj(self, name: str, location: str):
+        if name not in self.objects:
+            data = self.read(name, location)
+            if data is None:
+                return None
+            try:
+                self.objects[name] = json.loads(data)
+            except (ValueError, UnicodeError):
+                self.issue('invalid_json', location, f'Invalid JSON in {name}')
+                self.objects[name] = None
+        return self.objects[name]
+
+    def rows(self, name: str, key: str) -> tuple[list[tuple[dict, str]], dict[str, dict]]:
+        data = self.read(name, name)
+        rows, index = [], {}
+        if data is None:
+            return rows, index
+        try:
+            text = data.decode('utf-8')
+        except UnicodeError:
+            self.issue('invalid_utf8', name, 'JSONL must be UTF-8')
+            return rows, index
+        for line, value in enumerate(text.splitlines(), 1):
+            if not value.strip():
+                continue
+            location = f'{name}:{line}'
+            try:
+                row = json.loads(value)
+            except ValueError:
+                self.issue('invalid_json', location, 'Invalid JSONL record')
+                continue
+            if not isinstance(row, dict):
+                self.issue('invalid_record', location, 'Expected an object')
+                continue
+            rows.append((row, location))
+            identifier = row.get(key)
+            if not isinstance(identifier, str) or not identifier.strip():
+                self.issue('invalid_identifier', location, f'Missing or invalid {key}')
+            elif identifier in index:
+                self.issue('duplicate_identifier', location, f'Duplicate {key}: {identifier}')
+            else:
+                index[identifier] = row
+        return rows, index
+
+    def reference(self, value, index: dict, location: str, kind: str):
+        if not isinstance(value, str) or value not in index:
+            self.issue('missing_reference', location, f'Unknown {kind} identifier')
+            return None
+        return index[value]
+
+    def binding(self, source: dict, local: str, location: str, kind: str):
+        raw = source.get('raw_file')
+        if not isinstance(raw, str):
+            return
+        pair = (raw, local)
+        if pair in self.bound_paths:
+            return
+        self.bound_paths.add(pair)
+        if local == raw:
+            return
+        rp, lp = PurePosixPath(raw), PurePosixPath(local)
+        if kind == 'data_point' and rp.parts[:2] == ('raw', 'projects'):
+            if lp != rp.with_name('metadata.json'):
+                self.issue('source_substitution', location, 'Metadata is not from the referenced source directory')
+            return
+        if rp.parts[:2] == ('raw', 'projects'):
+            folder = PurePosixPath('derived', *rp.parts[1:-1])
+            expected_name = 'LICENSE.txt' if rp.name == 'license.json' else 'README.md'
+            if lp != folder / expected_name:
+                self.issue('source_substitution', location, 'Derived document does not belong to the source capture')
+                return
+            captured = self.obj(raw, location)
+            response = captured.get('response') if isinstance(captured, dict) else None
+            if not isinstance(response, dict) or response.get('encoding') != 'base64':
+                self.issue('provenance_unverified', location, 'Unsupported captured document encoding', 'warning')
+                return
+            content = response.get('content')
+            try:
+                if not isinstance(content, str):
+                    raise ValueError('content')
+                decoded = base64.b64decode(''.join(content.split()), validate=True)
+            except (ValueError, binascii.Error):
+                self.issue('invalid_capture', location, 'Invalid base64 content')
+                return
+            derived = self.read(local, location)
+            if derived is not None and derived != decoded:
+                self.issue('derived_mismatch', location, 'Derived bytes differ from the decoded captured document')
+            blob = source.get('git_blob_sha')
+            if blob is not None and blob != hashlib.sha1(b'blob ' + str(len(decoded)).encode() + b'\0' + decoded).hexdigest():
+                self.issue('blob_hash_mismatch', location, 'Decoded content differs from the registered Git blob SHA')
+            return
+        if rp.parts[:2] == ('raw', 'web'):
+            expected = PurePosixPath('derived', 'web', rp.stem + '.txt')
+            if lp != expected:
+                self.issue('source_substitution', location, 'Extracted text is not mapped to this web capture')
+            else:
+                self.issue('provenance_unverified', location, 'HTML-to-text extraction is not independently reproduced', 'warning')
+            return
+        self.issue('provenance_unverified', location, 'No supported binding from this capture to the local file', 'warning')
+
+    def quote(self, row: dict, location: str):
+        local, quote, line, locator = (row.get(k) for k in ('local_path', 'quote', 'line', 'locator'))
+        data = self.read(local, location)
+        match = re.fullmatch(r'([^:\r\n]+):L([1-9][0-9]*)(?:-L?([1-9][0-9]*))?', locator) if isinstance(locator, str) else None
+        if not match or type(line) is not int or line != int(match[2]):
+            self.issue('invalid_locator', location, 'Expected label:Lstart[-Lend] matching the positive line field')
+            return
+        end = int(match[3]) if match[3] else line
+        label = match[1]
+        # Atlas license extracts deliberately use LICENSE.txt for both LICENSE and LICENSE.md.
+        basename = PurePosixPath(local).name if isinstance(local, str) else ''
+        labels = {basename}
+        if basename == 'LICENSE.txt':
+            labels.update(('LICENSE', 'LICENSE.md'))
+        if isinstance(local, str) and local.startswith('derived/web/'):
+            labels.add('extracted text')
+        if label not in labels or end < line:
+            self.issue('invalid_locator', location, 'Locator label or range does not match local_path')
+            return
+        if not isinstance(quote, str) or not quote:
+            self.issue('invalid_quote', location, 'Expected a nonempty exact quotation')
+            return
+        if data is None:
+            return
+        try:
+            lines = data.decode('utf-8').splitlines(keepends=True)
+        except UnicodeError:
+            self.issue('invalid_utf8', location, 'Quoted file must be UTF-8')
+            return
+        if end > len(lines):
+            self.issue('invalid_locator', location, 'Line range exceeds the local file')
+            return
+        segment = ''.join(lines[line - 1:end])
+        # No whitespace or newline normalization. A quote may be an excerpt of its anchored line.
+        offset = segment.find(quote)
+        if offset < 0 or offset >= len(lines[line - 1]):
+            self.issue('quote_mismatch', location, 'Exact quote not found at the specified line/range')
+        else:
+            self.checked_quotes += 1
+
+    def data_point(self, row: dict, location: str):
+        local = row.get('local_path')
+        self.read(local, location)
+        if row.get('locator') != 'GitHub repository metadata':
+            self.issue('unsupported_locator', location, 'Computed or unknown data-point locator is not verified', 'warning')
+            return
+        if row.get('line') is not None:
+            self.issue('invalid_locator', location, 'Metadata data points must have a null line')
+        if not isinstance(local, str):
+            return
+        obj = self.obj(local, location)
+        response = obj.get('response') if isinstance(obj, dict) else None
+        try:
+            quote = json.loads(row.get('quote', ''))
+        except (ValueError, TypeError):
+            quote = None
+        keys = {'archived', 'full_name', 'id', 'license_spdx_api'}
+        if not isinstance(response, dict) or not isinstance(quote, dict) or set(quote) != keys:
+            self.issue('invalid_data_point', location, 'Expected captured repository metadata and the supported projection')
+            return
+        license_data = response.get('license')
+        expected = {k: response.get(k) for k in ('archived', 'full_name', 'id')}
+        expected['license_spdx_api'] = license_data.get('spdx_id') if isinstance(license_data, dict) else None
+        if any(type(quote[k]) is not type(expected[k]) or quote[k] != expected[k] for k in keys):
+            self.issue('data_point_mismatch', location, 'Quoted metadata projection differs from the capture')
+        else:
+            self.checked_data_points += 1
+
+    def hashes(self, manifest: dict, location: str):
+        for name, expected in manifest.items():
+            if not isinstance(expected, str) or not re.fullmatch('[0-9a-f]{64}', expected):
+                self.issue('invalid_hash', location, 'Expected lowercase SHA-256 hex digest')
+                continue
+            data = self.read(name, f'{location}:{name}')
+            if data is not None and digest(data) != expected:
+                self.issue('hash_mismatch', f'{location}:{name}', 'File differs from the registered SHA-256')
+
+
+def verify_inputs(root: Path, manifest_path: Path) -> dict:
+    """Verify an explicitly supplied trusted manifest; names are relative to root."""
+    work = _Audit(root)
+    try:
+        manifest = json.loads(manifest_path.read_bytes())
+    except (OSError, ValueError, UnicodeError):
+        work.issue('invalid_manifest', 'input_hashes.json', 'Manifest is missing or invalid JSON')
+        manifest = None
+    if not isinstance(manifest, dict) or not manifest:
+        work.issue('invalid_manifest', 'input_hashes.json', 'Expected a nonempty hash mapping')
+    else:
+        work.hashes(manifest, 'input_hashes.json')
+    return dict(ok=not work.issues, checked_files=sum(v is not None for v in work.files.values()), issues=work.issues)
+
+
+def audit(root: Path) -> dict:
+    """Read only ROOT; return structural findings, never factual truth certification."""
+    work = _Audit(root)
+    sources, source_index = work.rows('sources.jsonl', 'source_id')
+    evidence, evidence_index = work.rows('evidence.jsonl', 'evidence_id')
+    claims, _ = work.rows('claims.jsonl', 'claim_id')
+    for name, rows in (('sources', sources), ('evidence', evidence), ('claims', claims)):
+        if not rows:
+            work.issue('empty_table', name + '.jsonl', 'At least one record is required')
+    for source, location in sources:
+        locator = source.get('canonical_locator')
+        try:
+            parsed = urlsplit(locator) if isinstance(locator, str) else None
+            valid_url = parsed and parsed.scheme in ('http', 'https') and parsed.hostname and not any(c.isspace() for c in locator)
+        except ValueError:
+            valid_url = False
+        if not valid_url:
+            work.issue('invalid_source_locator', location, 'Expected an HTTP(S) canonical locator; it will not be fetched')
+        raw = source.get('raw_file')
+        data = work.read(raw, location)
+        expected = source.get('sha256')
+        if not isinstance(expected, str) or not re.fullmatch('[0-9a-f]{64}', expected):
+            work.issue('invalid_hash', location, 'Missing or invalid capture SHA-256')
+        elif data is not None and digest(data) != expected:
+            work.issue('hash_mismatch', location, 'Captured bytes differ from the registered SHA-256')
+    for row, location in evidence:
+        source = work.reference(row.get('source_id'), source_index, location, 'source')
+        kind = row.get('evidence_type')
+        if kind == 'direct_quote':
+            work.quote(row, location)
+        elif kind == 'data_point':
+            work.data_point(row, location)
+        else:
+            work.read(row.get('local_path'), location)
+            work.issue('unsupported_evidence_type', location, 'Evidence type cannot be verified', 'warning')
+        local = row.get('local_path')
+        if source is not None and isinstance(local, str):
+            work.binding(source, local, location, kind)
+    for row, location in claims:
+        resolved = []
+        declared = row.get('source_ids')
+        refs = row.get('evidence_ids')
+        for values, index, kind in ((refs, evidence_index, 'evidence'), (declared, source_index, 'source')):
+            if not isinstance(values, list) or not values:
+                work.issue('invalid_claim_references', location, f'Expected nonempty {kind} identifiers')
+                continue
+            seen = set()
+            for value in values:
+                target = work.reference(value, index, location, kind)
+                if isinstance(value, str):
+                    if value in seen:
+                        work.issue('duplicate_reference', location, f'Repeated {kind} reference')
+                    seen.add(value)
+                if target is not None and kind == 'evidence':
+                    resolved.append(target)
+        if isinstance(declared, list) and all(isinstance(x, str) for x in declared):
+            actual = {e.get('source_id') for e in resolved if isinstance(e.get('source_id'), str)}
+            if actual != set(declared):
+                work.issue('claim_source_mismatch', location, 'Declared sources differ from referenced evidence sources')
+    # Only an explicitly local manifest is read. Never search parents or sibling directories.
+    if (work.root / 'input_hashes.json').is_file():
+        manifest = work.obj('input_hashes.json', 'input_hashes.json')
+        if not isinstance(manifest, dict) or not manifest:
+            work.issue('invalid_manifest', 'input_hashes.json', 'Expected a nonempty hash mapping')
+        else:
+            work.hashes(manifest, 'input_hashes.json')
+    errors = sum(x['severity'] == 'error' for x in work.issues)
+    warnings = len(work.issues) - errors
+    return dict(schema_version=1, ok=errors == 0, complete=errors == 0 and warnings == 0,
+                truth_certified=False, network_accessed=False,
+                counts=dict(sources=len(sources), evidence=len(evidence), claims=len(claims),
+                            files_read=sum(v is not None for v in work.files.values()),
+                            verified_quotes=work.checked_quotes, verified_data_points=work.checked_data_points,
+                            errors=errors, warnings=warnings),
+                issue_counts=dict(sorted(Counter(x['code'] for x in work.issues).items())), issues=work.issues)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='command', required=True)
+    command = commands.add_parser('audit', help='Audit a local corpus without modifying it')
+    command.add_argument('root', type=Path)
+    command = commands.add_parser('verify-inputs', help='Check an explicit trusted SHA-256 manifest')
+    command.add_argument('root', type=Path)
+    command.add_argument('manifest', type=Path)
+    args = parser.parse_args(argv)
+    result = audit(args.root) if args.command == 'audit' else verify_inputs(args.root, args.manifest)
+    print(json.dumps(result, ensure_ascii=True, indent=2))
+    return 0 if result['ok'] else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
