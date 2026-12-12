@@ -106,6 +106,7 @@ class _Audit:
         self.root = root.resolve()
         self.issues: list[dict] = []
         self.files: dict[str, bytes | None] = {}
+        self.paths: dict[str, Path] = {}
         self.objects: dict[str, object] = {}
         self.checked_quotes = 0
         self.checked_data_points = 0
@@ -120,10 +121,13 @@ class _Audit:
                 or PurePosixPath(name).is_absolute() or '..' in PurePosixPath(name).parts):
             self.issue('unsafe_path', location, 'Expected a root-relative POSIX path without traversal')
             return None
+        if name in self.paths:
+            return self.paths[name]
         path = (self.root / name).resolve()
         if not path.is_relative_to(self.root):
             self.issue('unsafe_path', location, 'Resolved path leaves the audit root')
             return None
+        self.paths[name] = path
         return path
 
     def read(self, name: object, location: str) -> bytes | None:

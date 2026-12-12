@@ -91,12 +91,13 @@ def run(output: Path) -> dict:
         code, stdout, stderr = invoke_cli(cli, 'audit', root)
         (output / (case['name'] + '.log')).write_text(stdout + stderr, encoding='utf-8')
         cli_report = json.loads(stdout)
+        unchanged = before == snapshot(root)
         passed = (matches(report, case['valid']) and matches(cli_report, case['valid'])
-                  and code == (0 if case['valid'] else 1) and report == cli_report and before == snapshot(root))
+                  and code == (0 if case['valid'] else 1) and report == cli_report and unchanged)
         if not passed:
             (false_positives if case['valid'] else missed).append(case['name'])
         outcomes.append(dict(case=case['name'], expected_valid=case['valid'], passed=passed,
-                             input_unchanged=before == snapshot(root), api_report=report,
+                             input_unchanged=unchanged, api_report=report,
                              cli_transport='in-process script entry point', cli_exit=code))
     result = dict(scope='seeded synthetic UTF-8 byte-offset oracle only; not truth, demand or real accuracy',
                   seed=SEED, ok=all(row['passed'] for row in outcomes),

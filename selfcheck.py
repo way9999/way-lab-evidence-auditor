@@ -14,11 +14,13 @@ import time
 if __package__:
     from .adversarial import run as run_adversarial
     from .byte_oracle import run as run_byte_oracle
+    from .provenance_oracle import run as run_provenance_oracle
     from .fixtures import CONTROLS, CORRUPTIONS, fixture, make_case, write_json
     from .project import audit, verify_inputs
 else:
     from adversarial import run as run_adversarial
     from byte_oracle import run as run_byte_oracle
+    from provenance_oracle import run as run_provenance_oracle
     from fixtures import CONTROLS, CORRUPTIONS, fixture, make_case, write_json
     from project import audit, verify_inputs
 
@@ -104,6 +106,12 @@ def run(output: Path) -> dict:
     missed.extend('byte-oracle-' + name for name in byte_oracle['missed_corruptions'])
     controls += byte_oracle['controls']
     corruptions += byte_oracle['corruptions']
+    provenance = run_provenance_oracle(output / 'provenance-oracle')
+    outcomes.extend(dict(check, case='provenance-oracle-' + check['case']) for check in provenance['checks'])
+    false_positives.extend('provenance-oracle-' + name for name in provenance['false_positives'])
+    missed.extend('provenance-oracle-' + name for name in provenance['missed_corruptions'])
+    controls += provenance['controls']
+    corruptions += provenance['corruptions']
     result = dict(scope='synthetic provenance cases only; no demand or truth validation',
                   ok=all(x['passed'] for x in outcomes),
                   controls=controls, corruptions=corruptions,
