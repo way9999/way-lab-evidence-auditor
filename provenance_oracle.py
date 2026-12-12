@@ -64,6 +64,15 @@ WEB_RECIPES = {f'web-{alias}-{shape}': code
                                    ('label', 'invalid_locator'))}
 WARNINGS.update(name for name in WEB_RECIPES if name.endswith('-exact'))
 
+# Presence and value are independent: explicit null is data, absence is not.
+METADATA_FIELDS = ('archived', 'full_name', 'id')
+METADATA_RECIPES = {f'metadata-projection-{shape}-{mask}': code
+                    for mask in range(1, 8)
+                    for shape, code in (('null', None), ('missing', 'invalid_data_point'))}
+METADATA_RECIPES.update({f'metadata-projection-license-{shape}': None
+                         for shape in ('absent', 'null', 'empty', 'spdx-null')})
+METADATA_RECIPES['metadata-projection-readme'] = 'invalid_data_point'
+
 
 def encode(value):
     return json.dumps(value, ensure_ascii=True, separators=(',', ':')).encode() + b'\n'
@@ -168,8 +177,30 @@ def build(root: Path, recipe: str, token: str):
     elif recipe.startswith('metadata-'):
         local = 'raw/projects/alpha/metadata.json'
         projection = dict(archived=False, full_name='synthetic/alpha', id=17, license_spdx_api='MIT')
-        files[local] = encode({'response': dict(archived=False, full_name='synthetic/alpha', id=17,
-                                               license={'spdx_id': 'MIT'})})
+        response = dict(archived=False, full_name='synthetic/alpha', id=17, license={'spdx_id': 'MIT'})
+        if recipe in METADATA_RECIPES:
+            shape = recipe.removeprefix('metadata-projection-')
+            if shape.startswith(('null-', 'missing-')):
+                mode, mask = shape.split('-')
+                for bit, field in enumerate(METADATA_FIELDS):
+                    if int(mask) & (1 << bit):
+                        projection[field] = None
+                        if mode == 'null':
+                            response[field] = None
+                        else:
+                            del response[field]
+            elif shape.startswith('license-'):
+                projection['license_spdx_api'] = None
+                if shape == 'license-absent':
+                    del response['license']
+                else:
+                    response['license'] = {'license-null': None, 'license-empty': {},
+                                           'license-spdx-null': {'spdx_id': None}}[shape]
+            elif shape == 'readme':
+                local = sources[0]['raw_file']
+                response = json.loads(files[local])['response']
+                projection = dict.fromkeys(projection)
+        files[local] = encode({'response': response})
         sources[0].update(raw_file=local, sha256=hashlib.sha256(files[local]).hexdigest())
         del sources[0]['git_blob_sha']
         evidence.update(evidence_type='data_point', local_path=local, locator='GitHub repository metadata',
@@ -230,7 +261,7 @@ def run(output: Path):
     outcomes, false_positives, missed = [], [], []
     for group in range(3):
         token = ''.join(rng.choice('abcXYZ019') for _ in range(16))
-        recipes = {**RECIPES, **CAPTURE_RECIPES, **WEB_RECIPES} if group == 0 else RECIPES
+        recipes = {**RECIPES, **CAPTURE_RECIPES, **WEB_RECIPES, **METADATA_RECIPES} if group == 0 else RECIPES
         for recipe, expected in recipes.items():
             name = f'{group:02}-{recipe}'
             root = output / 'cases' / name
@@ -242,6 +273,8 @@ def run(output: Path):
             warning = recipe in WARNINGS
             passed = (matches(report, expected, warning) and json.loads(stdout) == report
                       and code == (0 if expected is None or warning else 1))
+            if recipe in METADATA_RECIPES:
+                passed = passed and report['counts']['verified_data_points'] == (1 if expected is None else 0)
             baseline_detected = None
             if recipe == 'coordinated-rewrite':
                 manifest = output / (name + '-trusted.json')

@@ -328,8 +328,12 @@ class _Audit:
         if not isinstance(response, dict) or not isinstance(quote, dict) or set(quote) != keys:
             self.issue('invalid_data_point', location, 'Expected captured repository metadata and the supported projection')
             return
+        required = ('archived', 'full_name', 'id')
+        if any(key not in response for key in required):
+            self.issue('invalid_data_point', location, 'Captured repository metadata is missing a required projected field')
+            return
         license_data = response.get('license')
-        expected = {k: response.get(k) for k in ('archived', 'full_name', 'id')}
+        expected = {k: response[k] for k in required}
         expected['license_spdx_api'] = license_data.get('spdx_id') if isinstance(license_data, dict) else None
         if not _json_equal(quote, expected):
             self.issue('data_point_mismatch', location, 'Quoted metadata projection differs from the capture')
