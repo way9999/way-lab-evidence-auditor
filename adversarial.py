@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import base64
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+import io
 import json
 from pathlib import Path
-import subprocess
+import runpy
 import sys
 
 if __package__:
@@ -52,7 +54,31 @@ CASES = {
     'evidence-type-missing': 'invalid_evidence_type',
     'evidence-type-unknown': 'unsupported_evidence_type',
 }
+CASES['json-nested-control'] = None
+for slot in ('record', 'capture', 'manifest', 'quote'):
+    for form in ('complete', 'truncated'):
+        CASES[f'deep-{slot}-{form}'] = 'invalid_data_point' if slot == 'quote' else 'invalid_json'
+for slot in ('source', 'evidence', 'claim', 'capture', 'projection', 'manifest', 'escaped', 'nested', 'identical'):
+    CASES['duplicate-' + slot] = 'invalid_data_point' if slot == 'projection' else 'invalid_json'
+CASES['duplicate-sibling-control'] = None
 WARNING_CASES = {'metadata-unbound', 'metadata-substitution', 'evidence-type-unknown'}
+
+TEXT_SEPARATORS = {'u2028': '\u2028', 'u2029': '\u2029', 'nel': '\u0085',
+                   'vtab': '\v', 'formfeed': '\f', 'fs': '\x1c', 'gs': '\x1d', 'rs': '\x1e', 'cr': '\r'}
+for suffix in TEXT_SEPARATORS:
+    CASES['text-' + suffix] = None
+    CASES['inline-' + suffix] = None
+    CASES['wrong-line-' + suffix] = 'quote_mismatch'
+LINE_ENDINGS = {
+    'final-no-newline': (b'Header\nIndependent quote.', 2, 'Independent quote.', None),
+    'final-with-newline': (b'Header\nIndependent quote.\n', 2, 'Independent quote.\n', None),
+    'trailing-phantom': (b'Header\nIndependent quote.\n', 3, 'Independent quote.', 'invalid_locator'),
+    'empty-document': (b'', 1, 'Independent quote.', 'invalid_locator'),
+    'empty-line': (b'Header\n\nTail', 2, '\n', None),
+    'lone-cr-no-lf': (b'Header\rIndependent quote.', 1, 'Header\rIndependent quote.', None),
+    'lone-cr-second-line': (b'Header\rIndependent quote.', 2, 'Independent quote.', 'invalid_locator'),
+}
+CASES.update({name: values[3] for name, values in LINE_ENDINGS.items()})
 
 
 def build(root: Path, case: str):
@@ -62,6 +88,11 @@ def build(root: Path, case: str):
         content = b'Header\nPrefix Independent quote.\nFinal line.\n'
         if case.endswith('crlf'):
             content = content.replace(b'\n', b'\r\n')
+    elif case.startswith(('text-', 'inline-', 'wrong-line-')):
+        suffix = case.removeprefix('wrong-line-' if case.startswith('wrong-line-') else case.split('-')[0] + '-')
+        content = ('Header\nPrefix' + TEXT_SEPARATORS[suffix] + 'Independent quote.\nTail\n').encode('utf-8')
+    elif case in LINE_ENDINGS:
+        content = LINE_ENDINGS[case][0]
     raw = 'raw/projects/oracle/readme.json'
     local = 'derived/projects/oracle/README.md'
     capture = json.dumps({'response': {'encoding': 'base64', 'content': base64.b64encode(content).decode()}}).encode()
@@ -76,6 +107,28 @@ def build(root: Path, case: str):
                     locator='README.md:L2', line=2, quote='Independent quote.')
     sources, quotes = [source], [evidence]
     claim = dict(claim_id='claim', evidence_ids=['quote'], source_ids=['oracle'])
+    nested = ('[' * 20000 + ('0' + ']' * 20000 if case.endswith('-complete') else '')) if case.startswith('deep-') else None
+    if case == 'json-nested-control':
+        source['extra'] = json.loads('[' * 32 + '0' + ']' * 32)
+    elif case.startswith('deep-capture-'):
+        capture = nested.encode('utf-8')
+        (root / raw).write_bytes(capture)
+        source['sha256'] = hashlib.sha256(capture).hexdigest()
+    if case == 'duplicate-capture':
+        capture = capture.replace(b'"encoding": "base64"', b'"encoding":"unsupported","encoding":"base64"')
+        (root / raw).write_bytes(capture)
+        source['sha256'] = hashlib.sha256(capture).hexdigest()
+    if case.startswith(('text-', 'inline-', 'wrong-line-')):
+        if case.startswith('text-'):
+            evidence['quote'] = 'Prefix' + TEXT_SEPARATORS[case.removeprefix('text-')] + 'Independent quote.'
+        elif case.startswith('inline-'):
+            # Bare CR is ordinary content, even for an excerpt beginning within an LF line.
+            evidence['quote'] = TEXT_SEPARATORS[case.removeprefix('inline-')] + 'Independent quote.'
+        else:
+            evidence.update(line=3, locator='README.md:L3')
+    elif case in LINE_ENDINGS:
+        _, line, quote, _ = LINE_ENDINGS[case]
+        evidence.update(line=line, locator=f'README.md:L{line}', quote=quote)
     if case.startswith('multiline-'):
         newline = '\r\n' if case.endswith('crlf') else '\n'
         prefix = 'Prefix ' if case.startswith('multiline-full-') else ''
@@ -113,12 +166,12 @@ def build(root: Path, case: str):
         evidence.update(evidence_id='quote' + separator + 'evidence', source_id=source['source_id'])
         claim.update(claim_id='claim' + separator + 'id', claim='Text' + separator + 'inside JSON',
                      evidence_ids=[evidence['evidence_id']], source_ids=[source['source_id']])
-    elif case.startswith('metadata-'):
+    elif case.startswith(('metadata-', 'deep-quote-')) or case == 'duplicate-projection':
         local = 'raw/projects/oracle/metadata.json'
         metadata = dict(id=17, full_name='synthetic/oracle', archived=False, license={'spdx_id': 'MIT'})
         path = root / local
         path.write_text(json.dumps({'response': metadata}), encoding='utf-8')
-        registered = case in ('metadata-registered', 'metadata-hash-mismatch')
+        registered = case in ('metadata-registered', 'metadata-hash-mismatch', 'duplicate-projection') or case.startswith('deep-quote-')
         if registered:
             sources.append(dict(source_id='metadata-source', canonical_locator='https://example.invalid/oracle',
                                 raw_file=local, sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
@@ -132,12 +185,16 @@ def build(root: Path, case: str):
         claim['evidence_ids'].append('metadata')
         if registered:
             claim['source_ids'].append('metadata-source')
+        if case.startswith('deep-quote-'):
+            quotes[-1]['quote'] = nested
+        if case == 'duplicate-projection':
+            quotes[-1]['quote'] = quotes[-1]['quote'].replace('"id": 17', '"id":99,"id":17')
         if case == 'metadata-cross-source':
             other = root / 'raw/projects/unrelated/metadata.json'
             other.parent.mkdir(parents=True)
             other.write_bytes(path.read_bytes())
             quotes[-1]['local_path'] = 'raw/projects/unrelated/metadata.json'
-    elif case not in ('pristine', 'nul-manifest-path', 'jsonl-crlf') and not case.startswith(('multiline-', 'url-port-', 'evidence-type-')):
+    elif case not in ('pristine', 'nul-manifest-path', 'jsonl-crlf', 'json-nested-control') and case not in LINE_ENDINGS and not case.startswith(('multiline-', 'url-port-', 'evidence-type-', 'text-', 'inline-', 'wrong-line-', 'deep-', 'duplicate-')):
         raise ValueError(case)
     for name, rows in (('sources', sources), ('evidence', quotes), ('claims', [claim])):
         newline = '\r\n' if case == 'jsonl-crlf' else '\n'
@@ -145,6 +202,33 @@ def build(root: Path, case: str):
             json.dumps(row, ensure_ascii=not case.startswith('json-unicode-')) + newline for row in rows).encode('utf-8'))
     if case == 'nul-manifest-path':
         (root / 'input_hashes.json').write_text(json.dumps({'invalid\0': '0' * 64}), encoding='utf-8')
+    elif case.startswith('deep-manifest-'):
+        (root / 'input_hashes.json').write_text(nested, encoding='utf-8')
+    elif case.startswith('deep-record-'):
+        (root / 'claims.jsonl').write_text(nested, encoding='utf-8')
+    if case in ('duplicate-source', 'duplicate-escaped', 'duplicate-identical'):
+        path = root / 'sources.jsonl'
+        member = '"source_\\u0069d"' if case == 'duplicate-escaped' else '"source_id"'
+        first = 'oracle' if case == 'duplicate-identical' else 'other'
+        path.write_text(path.read_text(encoding='utf-8').replace(
+            '"source_id": "oracle"', '"source_id":"' + first + '",' + member + ':"oracle"'), encoding='utf-8')
+    elif case == 'duplicate-evidence':
+        path = root / 'evidence.jsonl'
+        path.write_text(path.read_text(encoding='utf-8').replace(
+            '"evidence_id": "quote"', '"evidence_id":"other","evidence_id":"quote"'), encoding='utf-8')
+    elif case in ('duplicate-claim', 'duplicate-nested', 'duplicate-sibling-control'):
+        path = root / 'claims.jsonl'
+        text = path.read_text(encoding='utf-8')
+        if case == 'duplicate-claim':
+            text = text.replace('"evidence_ids": ["quote"]', '"evidence_ids":["missing"],"evidence_ids":["quote"]')
+        else:
+            extra = '{"flag":false,"flag":true}' if case == 'duplicate-nested' else '{"a":{"id":1},"b":{"id":2}}'
+            text = text.rstrip()[:-1] + ',"extra":' + extra + '}\n'
+        path.write_text(text, encoding='utf-8')
+    elif case == 'duplicate-manifest':
+        (root / 'input_hashes.json').write_text(
+            json.dumps({raw: '0' * 64})[:-1] + ',' + json.dumps(raw) + ':' + json.dumps(source['sha256']) + '}',
+            encoding='utf-8')
 
 
 def snapshot(root: Path):
@@ -161,6 +245,24 @@ def matches(report: dict, case: str, expected: str | None) -> bool:
             and report['issue_counts'].get(expected, 0) > 0)
 
 
+def invoke_cli(cli: Path, *arguments: str):
+    """Exercise the script entry point without one interpreter startup per case."""
+    stdout, stderr = io.StringIO(), io.StringIO()
+    previous = sys.argv
+    try:
+        sys.argv = [str(cli), *map(str, arguments)]
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                runpy.run_path(str(cli), run_name='__main__')
+            except SystemExit as exit:
+                code = exit.code
+            else:
+                code = 0
+    finally:
+        sys.argv = previous
+    return code, stdout.getvalue(), stderr.getvalue()
+
+
 def run(output: Path) -> dict:
     output.mkdir(parents=True, exist_ok=False)
     outcomes, false_positives, missed = [], [], []
@@ -169,6 +271,7 @@ def run(output: Path) -> dict:
         root = output / case
         build(root, case)
         before = snapshot(root)
+        recursion_limit = sys.getrecursionlimit()
         outcome = dict(case=case, expected_code=expected)
         try:
             report = audit(root)
@@ -177,28 +280,29 @@ def run(output: Path) -> dict:
             (output / (case + '.json')).write_text(json.dumps(report, indent=2), encoding='utf-8')
         except Exception as error:
             outcome.update(api_passed=False, exception=type(error).__name__, detail=str(error))
-        args = [sys.executable, str(cli), 'audit', str(root)]
-        completed = subprocess.run(args, capture_output=True, text=True, encoding='utf-8', timeout=5)
-        (output / (case + '.log')).write_text(completed.stdout + completed.stderr, encoding='utf-8')
+        code, stdout, stderr = invoke_cli(cli, 'audit', root)
+        outcome['cli_transport'] = 'in-process script entry point'
+        (output / (case + '.log')).write_text(stdout + stderr, encoding='utf-8')
         try:
-            report = json.loads(completed.stdout)
-            outcome['cli_passed'] = completed.returncode == (0 if expected is None or case in WARNING_CASES else 1) and matches(report, case, expected)
+            report = json.loads(stdout)
+            outcome['cli_passed'] = code == (0 if expected is None or case in WARNING_CASES else 1) and matches(report, case, expected)
         except ValueError:
             outcome['cli_passed'] = False
-        if case == 'nul-manifest-path':
+        if case in ('nul-manifest-path', 'duplicate-manifest') or case.startswith('deep-manifest-'):
+            manifest_expected = 'invalid_manifest' if case.startswith('deep-') or case == 'duplicate-manifest' else expected
             try:
                 report = verify_inputs(root, root / 'input_hashes.json')
-                outcome['manifest_api_passed'] = not report['ok'] and any(x['code'] == expected for x in report['issues'])
+                outcome['manifest_api_passed'] = not report['ok'] and any(x['code'] == manifest_expected for x in report['issues'])
             except Exception as error:
                 outcome.update(manifest_api_passed=False, manifest_exception=type(error).__name__)
-            completed = subprocess.run([sys.executable, str(cli), 'verify-inputs', str(root), str(root / 'input_hashes.json')],
-                                       capture_output=True, text=True, encoding='utf-8', timeout=5)
-            (output / 'manifest-cli.log').write_text(completed.stdout + completed.stderr, encoding='utf-8')
+            code, stdout, stderr = invoke_cli(cli, 'verify-inputs', root, root / 'input_hashes.json')
+            (output / (case + '-manifest-cli.log')).write_text(stdout + stderr, encoding='utf-8')
             try:
-                report = json.loads(completed.stdout)
-                outcome['manifest_cli_passed'] = completed.returncode == 1 and any(x['code'] == expected for x in report['issues'])
+                report = json.loads(stdout)
+                outcome['manifest_cli_passed'] = code == 1 and any(x['code'] == manifest_expected for x in report['issues'])
             except ValueError:
                 outcome['manifest_cli_passed'] = False
+        outcome['recursion_limit_passed'] = sys.getrecursionlimit() == recursion_limit
         outcome['input_unchanged'] = before == snapshot(root)
         outcome['passed'] = all(value for key, value in outcome.items() if key.endswith('_passed')) and outcome['input_unchanged']
         if not outcome['passed']:

@@ -15,6 +15,16 @@ from urllib.parse import urlsplit
 def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    """Reject ambiguous members, including names equal after JSON escape decoding."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('Duplicate JSON object member')
+        result[key] = value
+    return result
+
+
 
 class _Audit:
     def __init__(self, root: Path):
@@ -59,8 +69,8 @@ class _Audit:
             if data is None:
                 return None
             try:
-                self.objects[name] = json.loads(data)
-            except (ValueError, UnicodeError):
+                self.objects[name] = json.loads(data, object_pairs_hook=_unique_object)
+            except (ValueError, UnicodeError, RecursionError):
                 self.issue('invalid_json', location, f'Invalid JSON in {name}')
                 self.objects[name] = None
         return self.objects[name]
@@ -80,8 +90,8 @@ class _Audit:
                 continue
             location = f'{name}:{line}'
             try:
-                row = json.loads(value)
-            except ValueError:
+                row = json.loads(value, object_pairs_hook=_unique_object)
+            except (ValueError, RecursionError):
                 self.issue('invalid_json', location, 'Invalid JSONL record')
                 continue
             if not isinstance(row, dict):
@@ -191,7 +201,8 @@ class _Audit:
         if data is None:
             return
         try:
-            lines = data.decode('utf-8').splitlines(keepends=True)
+            # LF delimits physical lines; CRLF is preserved, bare CR/Unicode separators are content.
+            lines = re.findall(r'[^\n]*\n|[^\n]+', data.decode('utf-8'))
         except UnicodeError:
             self.issue('invalid_utf8', location, 'Quoted file must be UTF-8')
             return
@@ -202,7 +213,7 @@ class _Audit:
         # Inline excerpts are allowed; quotes crossing a newline must start at the line boundary.
         offset = segment.find(quote)
         if (offset < 0 or offset >= len(lines[line - 1])
-                or (offset != 0 and ('\n' in quote or '\r' in quote))):
+                or (offset != 0 and '\n' in quote)):
             self.issue('quote_mismatch', location, 'Exact quote not found at the specified line/range or multiline start')
         else:
             self.checked_quotes += 1
@@ -220,8 +231,8 @@ class _Audit:
         obj = self.obj(local, location)
         response = obj.get('response') if isinstance(obj, dict) else None
         try:
-            quote = json.loads(row.get('quote', ''))
-        except (ValueError, TypeError):
+            quote = json.loads(row.get('quote', ''), object_pairs_hook=_unique_object)
+        except (ValueError, TypeError, RecursionError):
             quote = None
         keys = {'archived', 'full_name', 'id', 'license_spdx_api'}
         if not isinstance(response, dict) or not isinstance(quote, dict) or set(quote) != keys:
@@ -249,8 +260,8 @@ def verify_inputs(root: Path, manifest_path: Path) -> dict:
     """Verify an explicitly supplied trusted manifest; names are relative to root."""
     work = _Audit(root)
     try:
-        manifest = json.loads(manifest_path.read_bytes())
-    except (OSError, ValueError, UnicodeError):
+        manifest = json.loads(manifest_path.read_bytes(), object_pairs_hook=_unique_object)
+    except (OSError, ValueError, UnicodeError, RecursionError):
         work.issue('invalid_manifest', 'input_hashes.json', 'Manifest is missing or invalid JSON')
         manifest = None
     if not isinstance(manifest, dict) or not manifest:
