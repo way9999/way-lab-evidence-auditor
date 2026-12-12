@@ -12,6 +12,12 @@ Final expanded synthetic measurement: **50/50 checks passed**, comprising 7 cont
 
 Iteration 7 adds an independent synthetic oracle with 1 control and 7 corruptions, separate from the original fixture generator. Its pre-fix execution observed NUL-path and oversized-locator exceptions, failure to classify surrogate paths as unsafe, and a missed Git blob hash mismatch when distinct source records shared a capture. The implementation now rejects NUL/surrogate paths, reports integer conversion limits as invalid locators, and scopes binding caches by source record and evidence kind. Selfcheck runs this oracle through both the API and real CLI, including malformed trusted-manifest paths, and includes it in separate false-positive/missed-corruption totals. These synthetic cases do not establish real-corpus accuracy or demand. Historical measurements above remain scoped to the earlier corpus; run selfcheck for current totals.
 
+Iteration 9 addresses independent feedback: JSONL is split only at LF, preserving literal U+2028/U+2029 inside valid JSON strings. Sibling metadata without its own registered source capture/hash is now explicitly unverified rather than complete. The supplied held-out oracle observed 2/38 false positives and 1/48 missed corruptions before this fix, with no crashes against the current baseline; its fixed seed remains 601306. The release regression corpus adds Unicode IDs across all tables, CRLF JSONL, directly registered metadata, unbound/replaced metadata, registered-hash mismatch and cross-source metadata. Warning-only provenance cases require `ok=true, complete=false`; they are counted as corruption detections, not structural errors. Generate current measurements with selfcheck; historical totals above describe earlier executions only. No synthetic result establishes real-corpus accuracy or demand.
+
+Post-fix iteration 9 execution: the supplied independent oracle passed **86/86** cases, **0/38 false positives**, **0/48 missed corruptions**, and no crashes. Release selfcheck and an isolated copy each passed **66/66** checks: 12 controls, 48 corruptions and 6 other CLI/manifest checks, with **0/12 false positives** and **0/48 missed corruptions**. These corpora overlap; their denominators must not be pooled. The private snapshot retained 59 sources, 152 evidence records, 68 claims and 165 files read; 107 quotes and 43 metadata projections were checked in a single 0.439-second audit. All 165 trusted hashes matched before and after. Its 4 structural errors remained; warnings now total 52 (51 unverified provenance, 1 unsupported locator), including 44 newly exposed unbound metadata captures. Real-corpus error rates remain unknown; this is integrity checking, not source authentication or factual validation.
+
+
+
 ## Isolated quick start
 
 Python 3.10+; no dependencies. Copy this directory's contents into an otherwise empty directory. All commands below work without private data or sibling paths:
@@ -44,7 +50,7 @@ from project import audit
 report = audit(Path('example'))
 ```
 
-Corpus tables are UTF-8 JSONL objects:
+Corpus tables are UTF-8 JSONL objects, separated by LF (CRLF is also accepted). Literal Unicode line/paragraph separators inside JSON strings do not delimit records:
 
 | Table | Required integrity fields |
 | --- | --- |
@@ -58,7 +64,7 @@ For `direct_quote`, use a positive one-based `line` and `filename:Lstart` or `fi
 
 Captured documents at `raw/projects/NAME/readme.json` or `license.json` contain `response.encoding = base64` and `response.content`. Their derived paths are respectively `derived/projects/NAME/README.md` and `LICENSE.txt`. Decoded bytes must match the derived file; optional `git_blob_sha` is checked using Git blob hashing. The synthetic generator shows this format. Distinct captures with the same quoted text cannot be substituted merely because the quote still matches.
 
-`data_point` with locator `GitHub repository metadata` checks the four-field JSON projection `archived`, `full_name`, `id`, `license_spdx_api` against `response` in the same source directory's `metadata.json`; `line` must be null. Other computations and evidence types are explicitly unverified warnings, not treated as exact quotations.
+`data_point` with locator `GitHub repository metadata` checks the four-field JSON projection `archived`, `full_name`, `id`, `license_spdx_api` against `response` in the local capture; `line` must be null. To verify its provenance, register that metadata file itself as a source's `raw_file` with its SHA-256 and reference that source. A sibling `metadata.json` in another capture's source directory has only a directory mapping, not a registered content binding: projection can match, but `provenance_unverified` keeps `complete=false`. A different source directory is rejected as `source_substitution`. Other computations and evidence types remain explicitly unverified warnings.
 
 Output includes `counts`, `issue_counts`, and `issues` with code/severity/location/detail. `ok` means no structural errors; `complete` additionally means no unverified warnings. CLI emits JSON and exits 0 for no errors, 1 for errors. Neither success field certifies claim truth. `truth_certified` and `network_accessed` are always false.
 

@@ -23,7 +23,16 @@ CASES = {
     'oversized-end': 'invalid_locator',
     'aliased-blob-hash': 'blob_hash_mismatch',
     'nul-manifest-path': 'unsafe_path',
+    'json-unicode-line-separator': None,
+    'json-unicode-paragraph-separator': None,
+    'jsonl-crlf': None,
+    'metadata-registered': None,
+    'metadata-unbound': 'provenance_unverified',
+    'metadata-substitution': 'provenance_unverified',
+    'metadata-hash-mismatch': 'hash_mismatch',
+    'metadata-cross-source': 'source_substitution',
 }
+WARNING_CASES = {'metadata-unbound', 'metadata-substitution'}
 
 
 def build(root: Path, case: str):
@@ -57,10 +66,42 @@ def build(root: Path, case: str):
         sources.append(dict(source, source_id='alias', git_blob_sha='0' * 40))
         quotes.append(dict(evidence, evidence_id='alias-quote', source_id='alias'))
         claim.update(evidence_ids=['quote', 'alias-quote'], source_ids=['oracle', 'alias'])
-    elif case not in ('pristine', 'nul-manifest-path'):
+    elif case.startswith('json-unicode-'):
+        separator = '\u2028' if case.endswith('line-separator') else '\u2029'
+        source['source_id'] += separator + 'source'
+        evidence.update(evidence_id='quote' + separator + 'evidence', source_id=source['source_id'])
+        claim.update(claim_id='claim' + separator + 'id', claim='Text' + separator + 'inside JSON',
+                     evidence_ids=[evidence['evidence_id']], source_ids=[source['source_id']])
+    elif case.startswith('metadata-'):
+        local = 'raw/projects/oracle/metadata.json'
+        metadata = dict(id=17, full_name='synthetic/oracle', archived=False, license={'spdx_id': 'MIT'})
+        path = root / local
+        path.write_text(json.dumps({'response': metadata}), encoding='utf-8')
+        registered = case in ('metadata-registered', 'metadata-hash-mismatch')
+        if registered:
+            sources.append(dict(source_id='metadata-source', canonical_locator='https://example.invalid/oracle',
+                                raw_file=local, sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+        if case in ('metadata-substitution', 'metadata-hash-mismatch'):
+            metadata.update(id=99, full_name='synthetic/unrelated', archived=True)
+            path.write_text(json.dumps({'response': metadata}), encoding='utf-8')
+        quotes.append(dict(evidence_id='metadata', source_id='metadata-source' if registered else 'oracle',
+                           evidence_type='data_point', local_path=local, locator='GitHub repository metadata',
+                           line=None, quote=json.dumps(dict(id=metadata['id'], full_name=metadata['full_name'],
+                                                           archived=metadata['archived'], license_spdx_api='MIT'))))
+        claim['evidence_ids'].append('metadata')
+        if registered:
+            claim['source_ids'].append('metadata-source')
+        if case == 'metadata-cross-source':
+            other = root / 'raw/projects/unrelated/metadata.json'
+            other.parent.mkdir(parents=True)
+            other.write_bytes(path.read_bytes())
+            quotes[-1]['local_path'] = 'raw/projects/unrelated/metadata.json'
+    elif case not in ('pristine', 'nul-manifest-path', 'jsonl-crlf'):
         raise ValueError(case)
     for name, rows in (('sources', sources), ('evidence', quotes), ('claims', [claim])):
-        (root / (name + '.jsonl')).write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+        newline = '\r\n' if case == 'jsonl-crlf' else '\n'
+        (root / (name + '.jsonl')).write_bytes(''.join(
+            json.dumps(row, ensure_ascii=not case.startswith('json-unicode-')) + newline for row in rows).encode('utf-8'))
     if case == 'nul-manifest-path':
         (root / 'input_hashes.json').write_text(json.dumps({'invalid\0': '0' * 64}), encoding='utf-8')
 
@@ -68,6 +109,15 @@ def build(root: Path, case: str):
 def snapshot(root: Path):
     return {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
             for p in root.rglob('*') if p.is_file()}
+
+
+def matches(report: dict, case: str, expected: str | None) -> bool:
+    if report['truth_certified'] is not False or report['network_accessed'] is not False:
+        return False
+    if expected is None:
+        return report['ok'] and report['complete']
+    return (report['ok'] == (case in WARNING_CASES) and not report['complete']
+            and report['issue_counts'].get(expected, 0) > 0)
 
 
 def run(output: Path) -> dict:
@@ -81,9 +131,8 @@ def run(output: Path) -> dict:
         outcome = dict(case=case, expected_code=expected)
         try:
             report = audit(root)
-            valid = (report['ok'] and report['complete']) if expected is None else (
-                not report['ok'] and report['issue_counts'].get(expected, 0) > 0)
-            outcome['api_passed'] = bool(valid and report['truth_certified'] is False and report['network_accessed'] is False)
+            valid = matches(report, case, expected)
+            outcome['api_passed'] = valid
             (output / (case + '.json')).write_text(json.dumps(report, indent=2), encoding='utf-8')
         except Exception as error:
             outcome.update(api_passed=False, exception=type(error).__name__, detail=str(error))
@@ -92,8 +141,7 @@ def run(output: Path) -> dict:
         (output / (case + '.log')).write_text(completed.stdout + completed.stderr, encoding='utf-8')
         try:
             report = json.loads(completed.stdout)
-            outcome['cli_passed'] = completed.returncode == (0 if expected is None else 1) and (
-                report['ok'] if expected is None else report['issue_counts'].get(expected, 0) > 0)
+            outcome['cli_passed'] = completed.returncode == (0 if expected is None or case in WARNING_CASES else 1) and matches(report, case, expected)
         except ValueError:
             outcome['cli_passed'] = False
         if case == 'nul-manifest-path':
@@ -116,7 +164,8 @@ def run(output: Path) -> dict:
             (false_positives if expected is None else missed).append(case)
         outcomes.append(outcome)
     result = dict(scope='independent synthetic hostile-input oracle; not real-corpus accuracy',
-                  ok=all(x['passed'] for x in outcomes), controls=1, corruptions=len(CASES) - 1,
+                  ok=all(x['passed'] for x in outcomes), controls=sum(code is None for code in CASES.values()),
+                  corruptions=sum(code is not None for code in CASES.values()),
                   false_positives=false_positives, missed_corruptions=missed, checks=outcomes)
     (output / 'measurements.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
     return result

@@ -35,11 +35,13 @@ def fixture(root: Path) -> dict[str, list[dict]]:
                              locator='README.md:L2', line=2, quote='Exact offline quotation.', evidence_type='direct_quote'))
     metadata = 'raw/projects/alpha/metadata.json'
     write_json(root / metadata, {'response': {'id': 1, 'full_name': 'synthetic/alpha', 'archived': False, 'license': {'spdx_id': 'MIT'}}})
-    evidence.append(dict(evidence_id='metadata', source_id='alpha', local_path=metadata,
+    sources.append(dict(source_id='alpha-metadata', canonical_locator='https://example.invalid/alpha',
+                        raw_file=metadata, sha256=hashlib.sha256((root / metadata).read_bytes()).hexdigest()))
+    evidence.append(dict(evidence_id='metadata', source_id='alpha-metadata', local_path=metadata,
                          locator='GitHub repository metadata', line=None, evidence_type='data_point',
                          quote=json.dumps(dict(id=1, full_name='synthetic/alpha', archived=False, license_spdx_api='MIT'))))
     claims = [dict(claim_id='claim-alpha', claim='A synthetic example, not a factual certification.',
-                   evidence_ids=['quote-alpha', 'metadata'], source_ids=['alpha'])]
+                   evidence_ids=['quote-alpha', 'metadata'], source_ids=['alpha', 'alpha-metadata'])]
     rows = dict(sources=sources, evidence=evidence, claims=claims)
     for name, values in rows.items():
         write_rows(root, name, values)

@@ -75,7 +75,7 @@ class _Audit:
         except UnicodeError:
             self.issue('invalid_utf8', name, 'JSONL must be UTF-8')
             return rows, index
-        for line, value in enumerate(text.splitlines(), 1):
+        for line, value in enumerate(text.split('\n'), 1):
             if not value.strip():
                 continue
             location = f'{name}:{line}'
@@ -118,6 +118,10 @@ class _Audit:
         if kind == 'data_point' and rp.parts[:2] == ('raw', 'projects'):
             if lp != rp.with_name('metadata.json'):
                 self.issue('source_substitution', location, 'Metadata is not from the referenced source directory')
+            else:
+                self.issue('provenance_unverified', location,
+                           'Sibling metadata has no registered source capture/hash; directory mapping alone is not provenance',
+                           'warning')
             return
         if rp.parts[:2] == ('raw', 'projects'):
             folder = PurePosixPath('derived', *rp.parts[1:-1])
