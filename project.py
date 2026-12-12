@@ -199,10 +199,11 @@ class _Audit:
             self.issue('invalid_locator', location, 'Line range exceeds the local file')
             return
         segment = ''.join(lines[line - 1:end])
-        # No whitespace or newline normalization. A quote may be an excerpt of its anchored line.
+        # Inline excerpts are allowed; quotes crossing a newline must start at the line boundary.
         offset = segment.find(quote)
-        if offset < 0 or offset >= len(lines[line - 1]):
-            self.issue('quote_mismatch', location, 'Exact quote not found at the specified line/range')
+        if (offset < 0 or offset >= len(lines[line - 1])
+                or (offset != 0 and ('\n' in quote or '\r' in quote))):
+            self.issue('quote_mismatch', location, 'Exact quote not found at the specified line/range or multiline start')
         else:
             self.checked_quotes += 1
 
@@ -272,6 +273,8 @@ def audit(root: Path) -> dict:
         locator = source.get('canonical_locator')
         try:
             parsed = urlsplit(locator) if isinstance(locator, str) else None
+            if parsed is not None:
+                parsed.port  # urlsplit validates port syntax/range lazily, when this property is read.
             valid_url = parsed and parsed.scheme in ('http', 'https') and parsed.hostname and not any(c.isspace() for c in locator)
         except ValueError:
             valid_url = False

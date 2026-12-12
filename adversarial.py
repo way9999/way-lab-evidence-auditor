@@ -31,6 +31,18 @@ CASES = {
     'metadata-substitution': 'provenance_unverified',
     'metadata-hash-mismatch': 'hash_mismatch',
     'metadata-cross-source': 'source_substitution',
+    'json-unicode-next-line': None,
+    'multiline-full-lf': None,
+    'multiline-full-crlf': None,
+    'multiline-offset-lf': 'quote_mismatch',
+    'multiline-offset-crlf': 'quote_mismatch',
+    'url-port-text': 'invalid_source_locator',
+    'url-port-negative': 'invalid_source_locator',
+    'url-port-overflow': 'invalid_source_locator',
+    'url-port-http': None,
+    'url-port-zero': None,
+    'url-port-max': None,
+    'url-port-ipv6': None,
 }
 WARNING_CASES = {'metadata-unbound', 'metadata-substitution'}
 
@@ -38,6 +50,10 @@ WARNING_CASES = {'metadata-unbound', 'metadata-substitution'}
 def build(root: Path, case: str):
     root.mkdir(parents=True, exist_ok=False)
     content = b'Header\nIndependent quote.\n'
+    if case.startswith('multiline-'):
+        content = b'Header\nPrefix Independent quote.\nFinal line.\n'
+        if case.endswith('crlf'):
+            content = content.replace(b'\n', b'\r\n')
     raw = 'raw/projects/oracle/readme.json'
     local = 'derived/projects/oracle/README.md'
     capture = json.dumps({'response': {'encoding': 'base64', 'content': base64.b64encode(content).decode()}}).encode()
@@ -52,6 +68,16 @@ def build(root: Path, case: str):
                     locator='README.md:L2', line=2, quote='Independent quote.')
     sources, quotes = [source], [evidence]
     claim = dict(claim_id='claim', evidence_ids=['quote'], source_ids=['oracle'])
+    if case.startswith('multiline-'):
+        newline = '\r\n' if case.endswith('crlf') else '\n'
+        prefix = 'Prefix ' if case.startswith('multiline-full-') else ''
+        evidence.update(locator='README.md:L2-L3', quote=prefix + 'Independent quote.' + newline + 'Final line.')
+    elif case.startswith('url-port-'):
+        endpoint = {'text': 'example.invalid:not-a-port', 'negative': 'example.invalid:-1',
+                    'overflow': 'example.invalid:65536', 'http': 'example.invalid:80',
+                    'zero': 'example.invalid:0', 'max': 'example.invalid:65535',
+                    'ipv6': '[2001:db8::1]:443'}[case.removeprefix('url-port-')]
+        source['canonical_locator'] = 'https://' + endpoint + '/oracle'
     if case == 'nul-source-path':
         source['raw_file'] = 'raw/invalid\0.json'
     elif case == 'nul-evidence-path':
@@ -67,7 +93,8 @@ def build(root: Path, case: str):
         quotes.append(dict(evidence, evidence_id='alias-quote', source_id='alias'))
         claim.update(evidence_ids=['quote', 'alias-quote'], source_ids=['oracle', 'alias'])
     elif case.startswith('json-unicode-'):
-        separator = '\u2028' if case.endswith('line-separator') else '\u2029'
+        separator = {'json-unicode-line-separator': '\u2028', 'json-unicode-paragraph-separator': '\u2029',
+                     'json-unicode-next-line': '\u0085'}[case]
         source['source_id'] += separator + 'source'
         evidence.update(evidence_id='quote' + separator + 'evidence', source_id=source['source_id'])
         claim.update(claim_id='claim' + separator + 'id', claim='Text' + separator + 'inside JSON',
@@ -96,7 +123,7 @@ def build(root: Path, case: str):
             other.parent.mkdir(parents=True)
             other.write_bytes(path.read_bytes())
             quotes[-1]['local_path'] = 'raw/projects/unrelated/metadata.json'
-    elif case not in ('pristine', 'nul-manifest-path', 'jsonl-crlf'):
+    elif case not in ('pristine', 'nul-manifest-path', 'jsonl-crlf') and not case.startswith(('multiline-', 'url-port-')):
         raise ValueError(case)
     for name, rows in (('sources', sources), ('evidence', quotes), ('claims', [claim])):
         newline = '\r\n' if case == 'jsonl-crlf' else '\n'
