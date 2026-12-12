@@ -118,6 +118,18 @@ Two independent feedback corpora reproduced consumer-visible misses before repai
 
 The synthetic capture oracle adds 39 cases (13 recipes in three groups) for these boundaries, including unsupported encoding warnings and invalid/missing base64 content errors. Existing consumer regressions remain. Run the commands below for current measurements; overlapping corpora are not pooled. Real snapshot scope remains 59 sources, 152 evidence records, 68 claims and 165 files, without independent human accuracy labels. This eight-file MIT bundle contains synthetic fixtures only, no private captures or sibling dependencies. Integrity does not certify truth, source identity, link accessibility or demand; the tool does not publish.
 
+## Current verification scope
+
+The audit implementation and all existing consumer regressions are retained. The preceding execution passed 392/392 checks in both the workspace and an isolated release, with synthetic false positives 0/104 and missed corruptions 0/282. These are historical bounded synthetic results, not real accuracy or demand evidence. Run the commands below for current measurements. The private snapshot remains separately scoped: 59 sources, 152 evidence records, 68 claims, 165 files; its preceding audit reported four errors and 52 warnings, with all trusted hashes matching before and after. Real false-positive and miss rates remain unknown without independent labels.
+
+A separate private copied-queue experiment examines SQLite VM cancellation, rollback, same-connection retries, real process termination and concurrent histories with an independent memory oracle. The target and challenge inputs/logs are excluded from this eight-file MIT bundle and from audit accuracy denominators. Passing exercised cases does not imply arbitrary-failure recovery, factual truth, demand or exactly-once external effects. This directory remains self-contained and does not publish.
+
+## Capture structure boundary coverage
+
+The latest independent feedback was replayed unchanged against the current baseline: 76/76 cases (25 controls, 51 corruptions, seed 38132026) and 165/165 (58 controls, 107 corruptions, seed 28132026), with no false positives, misses, diagnostic mismatches or crashes; 20 actual CLI calls agreed. These confirm existing fixes, not new accuracy improvements. The corpora overlap other checks and must not be pooled.
+
+The capture oracle now adds 24 synthetic cases crossing derived/raw/safe-alias/unreferenced modes with unsupported, absent or array-valued encoding, truncated/duplicate-member JSON, and array-valued base64 content. Unsupported encoding must remain warning-only and incomplete; malformed JSON/content must be a structural error even without evidence references. Every case compares API and in-process script-entry JSON/exit status and input hashes; the four existing real CLI subprocess checks remain. Run the commands below for current measurements. Private snapshot measurements remain separately scoped above; real accuracy, authenticity, factual truth and demand are not certified.
+
 ## Isolated quick start
 
 Python 3.10+; no dependencies. Copy this directory's contents into an otherwise empty directory. All commands below work without private data or sibling paths:

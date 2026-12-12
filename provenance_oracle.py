@@ -30,6 +30,20 @@ RECIPES = {
 }
 WARNINGS = {'unbound-metadata', 'web-extract', 'blob-unused-unsupported'}
 
+# Held-out source-level shapes crossed with evidence representation, not binding helpers.
+CAPTURE_SHAPES = {
+    'unknown-encoding': 'provenance_unverified',
+    'missing-encoding': 'provenance_unverified',
+    'array-encoding': 'provenance_unverified',
+    'truncated-json': 'invalid_json',
+    'duplicate-json': 'invalid_json',
+    'array-content': 'invalid_capture',
+}
+CAPTURE_RECIPES = {f'capture-{mode}-{shape}': code
+                   for mode in ('derived', 'raw', 'alias', 'unused')
+                   for shape, code in CAPTURE_SHAPES.items()}
+WARNINGS.update(name for name, code in CAPTURE_RECIPES.items() if code == 'provenance_unverified')
+
 
 def encode(value):
     return json.dumps(value, ensure_ascii=True, separators=(',', ':')).encode() + b'\n'
@@ -133,6 +147,30 @@ def build(root: Path, recipe: str, token: str):
             del evidence['line']
         elif recipe == 'metadata-bool-line':
             evidence['line'] = False
+    elif recipe.startswith('capture-'):
+        _, mode, shape = recipe.split('-', 2)
+        raw = sources[0]['raw_file']
+        response = json.loads(files[raw])['response']
+        if shape == 'unknown-encoding':
+            response['encoding'] = 'unsupported'
+        elif shape == 'missing-encoding':
+            del response['encoding']
+        elif shape == 'array-encoding':
+            response['encoding'] = ['base64']
+        elif shape == 'array-content':
+            response['content'] = [response['content']]
+        files[raw] = encode({'response': response})
+        if shape == 'truncated-json':
+            files[raw] = b'{"response":'
+        elif shape == 'duplicate-json':
+            files[raw] = b'{"response":{},"response":' + encode(response).rstrip(b'\n') + b'}\n'
+        sources[0]['sha256'] = hashlib.sha256(files[raw]).hexdigest()
+        if mode in ('raw', 'alias'):
+            evidence.update(local_path=('./' if mode == 'alias' else '') + raw,
+                            locator='readme.json:L1', line=1, quote='{')
+        elif mode == 'unused':
+            evidence.update(source_id='beta', local_path='derived/projects/beta/README.md')
+            claim['source_ids'] = ['beta']
     elif recipe != 'pristine':
         raise ValueError(recipe)
     files.update({'sources.jsonl': b''.join(map(encode, sources)),
@@ -158,7 +196,8 @@ def run(output: Path):
     outcomes, false_positives, missed = [], [], []
     for group in range(3):
         token = ''.join(rng.choice('abcXYZ019') for _ in range(16))
-        for recipe, expected in RECIPES.items():
+        recipes = {**RECIPES, **CAPTURE_RECIPES} if group == 0 else RECIPES
+        for recipe, expected in recipes.items():
             name = f'{group:02}-{recipe}'
             root = output / 'cases' / name
             trusted = build(root, recipe, token)
