@@ -24,13 +24,14 @@ class _Audit:
         self.objects: dict[str, object] = {}
         self.checked_quotes = 0
         self.checked_data_points = 0
-        self.bound_paths: set[tuple[str, str]] = set()
+        self.bound_paths: set[tuple[int, str, str]] = set()
 
     def issue(self, code: str, location: str, detail: str, severity: str = 'error'):
         self.issues.append(dict(code=code, severity=severity, location=location, detail=detail))
 
     def path(self, name: object, location: str) -> Path | None:
         if (not isinstance(name, str) or not name or '\\' in name or ':' in name
+                or '\0' in name or any('\ud800' <= char <= '\udfff' for char in name)
                 or PurePosixPath(name).is_absolute() or '..' in PurePosixPath(name).parts):
             self.issue('unsafe_path', location, 'Expected a root-relative POSIX path without traversal')
             return None
@@ -106,7 +107,8 @@ class _Audit:
         raw = source.get('raw_file')
         if not isinstance(raw, str):
             return
-        pair = (raw, local)
+        # Binding also depends on evidence kind and this source's registered blob hash.
+        pair = (id(source), local, kind)
         if pair in self.bound_paths:
             return
         self.bound_paths.add(pair)
@@ -156,10 +158,18 @@ class _Audit:
         local, quote, line, locator = (row.get(k) for k in ('local_path', 'quote', 'line', 'locator'))
         data = self.read(local, location)
         match = re.fullmatch(r'([^:\r\n]+):L([1-9][0-9]*)(?:-L?([1-9][0-9]*))?', locator) if isinstance(locator, str) else None
-        if not match or type(line) is not int or line != int(match[2]):
+        if not match or type(line) is not int:
             self.issue('invalid_locator', location, 'Expected label:Lstart[-Lend] matching the positive line field')
             return
-        end = int(match[3]) if match[3] else line
+        try:
+            start = int(match[2])
+            end = int(match[3]) if match[3] else line
+        except ValueError:
+            self.issue('invalid_locator', location, 'Line number exceeds the integer parsing limit')
+            return
+        if line != start:
+            self.issue('invalid_locator', location, 'Locator start differs from the line field')
+            return
         label = match[1]
         # Atlas license extracts deliberately use LICENSE.txt for both LICENSE and LICENSE.md.
         basename = PurePosixPath(local).name if isinstance(local, str) else ''

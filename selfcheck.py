@@ -11,9 +11,11 @@ import tempfile
 import time
 
 if __package__:
+    from .adversarial import run as run_adversarial
     from .fixtures import CONTROLS, CORRUPTIONS, fixture, make_case, write_json
     from .project import audit, verify_inputs
 else:
+    from adversarial import run as run_adversarial
     from fixtures import CONTROLS, CORRUPTIONS, fixture, make_case, write_json
     from project import audit, verify_inputs
 
@@ -86,11 +88,17 @@ def run(output: Path) -> dict:
         except ValueError:
             passed = False
         outcomes.append(dict(case='cli-manifest-' + name, passed=passed, exit_code=result.returncode))
+    independent = run_adversarial(output / 'independent')
+    outcomes.extend(dict(check, case='independent-' + check['case']) for check in independent['checks'])
+    false_positives.extend('independent-' + name for name in independent['false_positives'])
+    missed.extend('independent-' + name for name in independent['missed_corruptions'])
+    controls = len(CONTROLS) + independent['controls']
+    corruptions = len(CORRUPTIONS) + independent['corruptions']
     result = dict(scope='synthetic provenance cases only; no demand or truth validation',
                   ok=all(x['passed'] for x in outcomes),
-                  controls=len(CONTROLS), corruptions=len(CORRUPTIONS),
+                  controls=controls, corruptions=corruptions,
                   false_positives=false_positives, missed_corruptions=missed,
-                  false_positive_denominator=len(CONTROLS), missed_corruption_denominator=len(CORRUPTIONS),
+                  false_positive_denominator=controls, missed_corruption_denominator=corruptions,
                   checks=outcomes, elapsed_seconds=time.perf_counter() - start)
     write_json(output / 'measurements.json', result)
     return result

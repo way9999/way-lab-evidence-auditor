@@ -10,6 +10,8 @@ Measured private scope: one copied research snapshot, 59 sources, 152 evidence r
 
 Final expanded synthetic measurement: **50/50 checks passed**, comprising 7 controls, 37 corruptions and 6 CLI/manifest checks; **0/7 false positives**, **0/37 missed corruptions**, 12.089 seconds internally measured. The final snapshot audit took 1.153 seconds with unchanged finding counts and matching input hashes before and after. Cases include captured-file substitution, missing source/claim tables, repeated references, matching CRLF captures, inline excerpts, and a semantically false claim with structurally valid citations. Measurements are single executions, not performance benchmarks. Synthetic fixtures validate integrity invariants, not demand or factual accuracy.
 
+Iteration 7 adds an independent synthetic oracle with 1 control and 7 corruptions, separate from the original fixture generator. Its pre-fix execution observed NUL-path and oversized-locator exceptions, failure to classify surrogate paths as unsafe, and a missed Git blob hash mismatch when distinct source records shared a capture. The implementation now rejects NUL/surrogate paths, reports integer conversion limits as invalid locators, and scopes binding caches by source record and evidence kind. Selfcheck runs this oracle through both the API and real CLI, including malformed trusted-manifest paths, and includes it in separate false-positive/missed-corruption totals. These synthetic cases do not establish real-corpus accuracy or demand. Historical measurements above remain scoped to the earlier corpus; run selfcheck for current totals.
+
 ## Isolated quick start
 
 Python 3.10+; no dependencies. Copy this directory's contents into an otherwise empty directory. All commands below work without private data or sibling paths:
@@ -20,6 +22,7 @@ python project.py audit example
 python selfcheck.py
 python selfcheck.py --output check-results
 python -m py_compile project.py selfcheck.py fixtures.py
+python adversarial.py --output independent-results
 ```
 
 `example` and `check-results` must not exist beforehand. `fixtures.py` is the small synthetic provenance fixture generator distributed with the release. Default selfcheck uses and removes a temporary directory. `--output` retains each separate case and its complete report, CLI logs, manifest checks, and `measurements.json`.
@@ -49,7 +52,7 @@ Corpus tables are UTF-8 JSONL objects:
 | evidence.jsonl | evidence_id, source_id, evidence_type, local_path, locator, line, quote |
 | claims.jsonl | claim_id, evidence_ids, source_ids |
 
-IDs must be nonempty and unique within each table. References must resolve; a claim's declared sources must equal the sources of its referenced evidence. Absolute file paths, traversal, backslashes, colon-containing file paths and symlinks leaving the root are rejected. Input is never executed or interpreted as instructions.
+IDs must be nonempty and unique within each table. References must resolve; a claim's declared sources must equal the sources of its referenced evidence. Absolute file paths, traversal, backslashes, colon-containing file paths, NUL, Unicode surrogate code points and symlinks leaving the root are rejected. Input is never executed or interpreted as instructions.
 
 For `direct_quote`, use a positive one-based `line` and `filename:Lstart` or `filename:Lstart-Lend`. Exact excerpts of an anchored line are supported. Multi-line quotes preserve newline bytes after UTF-8 decoding; whitespace and Unicode are never normalized. Filename labels must match the local file; compatibility labels are `LICENSE` / `LICENSE.md` for `LICENSE.txt`, and `extracted text` for `derived/web/*.txt`.
 
