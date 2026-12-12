@@ -52,6 +52,18 @@ CAPTURE_RECIPES = {f'capture-{mode}-{shape}': code
                    for shape, code in CAPTURE_SHAPES.items()}
 WARNINGS.update(name for name, code in CAPTURE_RECIPES.items() if code == 'provenance_unverified')
 
+WEB_PATHS = {
+    'plain': 'derived/web/alpha.txt', 'dot': './derived/web/alpha.txt',
+    'double-slash': 'derived//web/alpha.txt', 'inner-dot': 'derived/./web/alpha.txt',
+}
+WEB_RECIPES = {f'web-{alias}-{shape}': code
+               for alias in WEB_PATHS
+               for shape, code in (('exact', 'provenance_unverified'),
+                                   ('altered', 'quote_mismatch'),
+                                   ('substitution', 'source_substitution'),
+                                   ('label', 'invalid_locator'))}
+WARNINGS.update(name for name in WEB_RECIPES if name.endswith('-exact'))
+
 
 def encode(value):
     return json.dumps(value, ensure_ascii=True, separators=(',', ':')).encode() + b'\n'
@@ -114,13 +126,24 @@ def build(root: Path, recipe: str, token: str):
         evidence.update(evidence_type='data_point', local_path=local, locator='GitHub repository metadata',
                         line=None, quote=encode(dict(archived=False, full_name='synthetic/alpha',
                                                      id=17, license_spdx_api='MIT')).decode())
-    elif recipe == 'web-extract':
+    elif recipe == 'web-extract' or recipe in WEB_RECIPES:
         raw, local = 'raw/web/alpha.html', 'derived/web/alpha.txt'
         files[raw] = b'<p>Shared exact excerpt.</p>'
         files[local] = b'Shared exact excerpt.\n'
         sources[0].update(raw_file=raw, sha256=hashlib.sha256(files[raw]).hexdigest())
         del sources[0]['git_blob_sha']
         evidence.update(local_path=local, locator='extracted text:L1', line=1)
+        if recipe in WEB_RECIPES:
+            alias, shape = next((alias, recipe[len('web-' + alias + '-'):])
+                                for alias in WEB_PATHS if recipe.startswith('web-' + alias + '-'))
+            evidence['local_path'] = WEB_PATHS[alias]
+            if shape == 'altered':
+                evidence['quote'] = 'Missing exact excerpt.'
+            elif shape == 'substitution':
+                evidence['local_path'] = evidence['local_path'].replace('alpha.txt', 'beta.txt')
+                files['derived/web/beta.txt'] = files[local]
+            elif shape == 'label':
+                evidence['locator'] = 'unrelated text:L1'
     elif recipe.startswith('blob-'):
         if recipe.startswith('blob-unused-'):
             # Alpha remains registered, but no evidence or claim references it.
@@ -207,7 +230,7 @@ def run(output: Path):
     outcomes, false_positives, missed = [], [], []
     for group in range(3):
         token = ''.join(rng.choice('abcXYZ019') for _ in range(16))
-        recipes = {**RECIPES, **CAPTURE_RECIPES} if group == 0 else RECIPES
+        recipes = {**RECIPES, **CAPTURE_RECIPES, **WEB_RECIPES} if group == 0 else RECIPES
         for recipe, expected in recipes.items():
             name = f'{group:02}-{recipe}'
             root = output / 'cases' / name

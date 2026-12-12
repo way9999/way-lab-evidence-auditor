@@ -280,7 +280,7 @@ class _Audit:
         labels = {basename}
         if basename == 'LICENSE.txt':
             labels.update(('LICENSE', 'LICENSE.md'))
-        if isinstance(local, str) and local.startswith('derived/web/'):
+        if isinstance(local, str) and PurePosixPath(local).parts[:2] == ('derived', 'web'):
             labels.add('extracted text')
         if label not in labels or end < line:
             self.issue('invalid_locator', location, 'Locator label or range does not match local_path')
