@@ -7,6 +7,7 @@ from functools import cache
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -113,6 +114,28 @@ URL_SYNTAX['component-delimiters'] = ("https://user:password@example.invalid:443
 URL_SYNTAX['encoded-reserved'] = ('https://example.invalid/a%7Cb%5B%5D?q=%22#%7B%7D', True)
 URL_SYNTAX['encoded-unicode'] = ('https://example.invalid/%C3%A9', True)
 URL_SYNTAX['raw-unicode'] = ('https://example.invalid/\u00e9', False)
+URL_SYNTAX.update({
+    'ipv6-compressed': ('https://[2001:db8::1]:443/a', True),
+    'ipv6-full': ('https://[2001:db8:0:0:0:0:0:1]/a', True),
+    'ipv6-mapped': ('https://[::ffff:192.0.2.1]/a', True),
+    'future-basic': ('https://[v1.example]/a', True),
+    'future-colon': ('https://[vF.foo:bar]:80/a', True),
+    'future-uppercase': ('https://[V1.example]/a', True),
+    'future-delimiters': ("https://[v1.!$&'()*+,;=:_~]/a", True),
+    'ipv6-zone-raw': ('https://[fe80::1%eth0]/a', False),
+    'ipv6-zone-encoded': ('https://[fe80::1%25eth0]/a', False),
+    'ipv6-percent-bare': ('https://[fe80::1%]/a', False),
+    'ipv6-percent-short': ('https://[fe80::1%0]/a', False),
+    'ipv6-percent-invalid': ('https://[fe80::1%GG]/a', False),
+    'ipv6-invalid': ('https://[2001:db8:::1]/a', False),
+    'future-empty-version': ('https://[v.example]/a', False),
+    'future-empty-address': ('https://[v1.]/a', False),
+    'future-percent': ('https://[v1.a%20b]/a', False),
+    'future-at': ('https://[v1.a@b]/a', False),
+    'double-userinfo': ('https://user@other@example.invalid/a', False),
+    'port-leading-zeros': ('https://example.invalid:' + '0' * 5000 + '443/a', True),
+    'port-long-overflow': ('https://example.invalid:' + '9' * 5000 + '/a', False),
+})
 CASES.update(('url-syntax-' + name, None if valid else 'invalid_source_locator')
              for name, (_, valid) in URL_SYNTAX.items())
 for slot in ('source', 'evidence', 'claim', 'capture', 'manifest', 'projection', 'metadata'):
@@ -340,8 +363,9 @@ def build(root: Path, case: str):
 
 
 def snapshot(root: Path):
-    return {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in root.rglob('*') if p.is_file()}
+    return {(Path(folder) / name).relative_to(root).as_posix():
+            hashlib.sha256((Path(folder) / name).read_bytes()).hexdigest()
+            for folder, _, names in os.walk(root) for name in names}
 
 
 def matches(report: dict, case: str, expected: str | None) -> bool:

@@ -75,6 +75,20 @@ Canonical locators use ASCII RFC 3986 URI component syntax, not a permissive bro
 
 The first post-fix isolated selfcheck exceeded its 45-second limit, while workspace checks and both independent corpora passed. The script-entry harness now compiles the immutable CLI script once and executes it in a fresh namespace per case instead of repeatedly loading/compiling it. Every case still executes the real `__main__` guard and asserts JSON/exit status; four real subprocess checks remain. This is in-process entry coverage, not per-case process isolation. No timeout was raised and no cases were removed.
 
+## Iteration 28: release scope
+
+The audit implementation and all consumer regressions are retained. Generate current synthetic provenance measurements with the isolated commands below; false positives and missed corruptions have separate denominators. Historical private snapshot measurements above are not independently labeled accuracy estimates. A private copied-queue challenge checks cross-API/CLI idempotency and payload isolation; neither that target nor its fixtures/logs are included here, and queue outcomes do not enter audit accuracy denominators. This seven-file MIT bundle needs no private data, sibling project or network access. Synthetic provenance checks do not validate demand, factual truth or external exactly-once effects; publishing is not performed by this tool.
+
+## Iteration 29: RFC 3986 IP-literals and ports
+
+Two latest supplied independent corpora passed unchanged against the pre-edit current release: **59/59** (20 controls, 39 corruptions, seed 30132026) and **98/98** (22 controls, 76 corruptions, seed 22132026), with no false positives, misses or crashes. These confirm existing JSONL, typed-projection, path-alias and URI-component repairs, not new accuracy gains. Overlapping denominators are not pooled.
+
+A new 20-case synthetic IP-literal/authority probe observed **3/8 false positives** and **5/12 missed corruptions** before repair. Uppercase IPvFuture prefixes, valid IPvFuture sub-delimiters and a valid port with 5,000 leading zeros were rejected; IPv6 zone/percent suffixes and percent-encoded IPvFuture addresses were accepted. The release now validates RFC 3986 IPv6/IPvFuture syntax directly: IPvFuture `v` is case-insensitive and its address allows unreserved characters, sub-delimiters and colon, not percent encoding. IPv6 zone identifiers, including encoded ones from the separate RFC 6874 extension, are deliberately unsupported under this strict RFC 3986 contract. Leading zeros do not change a port's value; 0–65535 is checked without converting arbitrarily long integers or changing interpreter limits. No DNS, HTTP or reachability check occurs.
+
+Selfcheck retains all consumer regressions and adds these 20 cases with API, in-process script-entry JSON/exit and input-immutability assertions. Four actual CLI subprocess checks remain. Run the isolated commands below for current post-repair measurements. Synthetic integrity cases do not establish real-corpus accuracy, factual truth or demand. Private snapshot counts and unresolved findings above remain separately scoped; no private captures are shipped and no publishing is performed.
+
+The first final workspace check exceeded its 45-second deadline; it is recorded as a failed check, not a pass. A five-audit micro-profile found repeated path resolution on already cached file reads (45 path validations and 50 resolve calls). Reads now reuse only the same audit's existing validated byte cache; fixture hash scans use standard-library directory walking to avoid redundant per-entry stat calls. No cross-audit cache, cases removed or timeout increase; per-case immutable-input comparisons and real CLI checks remain.
+
 ## Isolated quick start
 
 Python 3.10+; no dependencies. Copy this directory's contents into an otherwise empty directory. All commands below work without private data or sibling paths:

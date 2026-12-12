@@ -7,10 +7,10 @@ import binascii
 from collections import Counter
 from decimal import Decimal, InvalidOperation
 import hashlib
+from ipaddress import IPv6Address
 import json
 from pathlib import Path, PurePosixPath
 import re
-from urllib.parse import urlsplit
 
 
 def digest(data: bytes) -> str:
@@ -62,27 +62,42 @@ def _json_equal(left, right) -> bool:
     return True
 
 
-_URI_ATOM = r"(?:[A-Za-z0-9._~!$&'()*+,;=-]|%[0-9A-Fa-f]{2})"
+_URI_CHAR = r"[A-Za-z0-9._~!$&'()*+,;=-]"
+_URI_ATOM = rf"(?:{_URI_CHAR}|%[0-9A-Fa-f]{{2}})"
 
 
 def _valid_locator(locator) -> bool:
     if not isinstance(locator, str) or any(c <= ' ' or c >= '\x7f' for c in locator):
         return False
-    try:
-        parsed = urlsplit(locator)
-        parsed.port  # Validate port syntax/range without connecting.
-        if parsed.scheme not in ('http', 'https') or not parsed.hostname:
-            return False
-        # RFC 3986: brackets belong only to IP literals, not path/query/fragment.
-        authority = rf'(?:{_URI_ATOM}|:)*@'
-        host = rf'(?:{_URI_ATOM}+|\[[A-Za-z0-9:.%_-]+\])'
-        if not re.fullmatch(rf'(?:{authority})?{host}(?::[0-9]*)?', parsed.netloc):
-            return False
-        return (re.fullmatch(rf'(?:{_URI_ATOM}|[:@/])*', parsed.path) is not None
-                and re.fullmatch(rf'(?:{_URI_ATOM}|[:@/?])*', parsed.query) is not None
-                and re.fullmatch(rf'(?:{_URI_ATOM}|[:@/?])*', parsed.fragment) is not None)
-    except ValueError:
+    uri = re.fullmatch(r'(?i:https?)://([^/?#]*)([^?#]*)(?:\?([^#]*))?(?:#(.*))?', locator)
+    if uri is None:
         return False
+    authority, path, query, fragment = uri.groups()
+    endpoint = re.fullmatch(
+        rf'(?:((?:{_URI_ATOM}|:)*)@)?(\[[^\[\]]+\]|{_URI_ATOM}+)(?::([0-9]*))?', authority)
+    if endpoint is None:
+        return False
+    _, host, port = endpoint.groups()
+    if host.startswith('['):
+        literal = host[1:-1]
+        if literal[:1].lower() == 'v':
+            if not re.fullmatch(rf'[vV][0-9A-Fa-f]+\.(?:{_URI_CHAR}|:)+', literal):
+                return False
+        else:
+            # RFC 3986 IP-literals exclude zone IDs (even percent-encoded ones).
+            if '%' in literal:
+                return False
+            try:
+                IPv6Address(literal)
+            except ValueError:
+                return False
+    if port:
+        significant = port.lstrip('0')
+        if len(significant) > 5 or (len(significant) == 5 and significant > '65535'):
+            return False
+    return (re.fullmatch(rf'(?:{_URI_ATOM}|[:@/])*', path) is not None
+            and re.fullmatch(rf'(?:{_URI_ATOM}|[:@/?])*', query or '') is not None
+            and re.fullmatch(rf'(?:{_URI_ATOM}|[:@/?])*', fragment or '') is not None)
 
 
 
@@ -112,15 +127,16 @@ class _Audit:
         return path
 
     def read(self, name: object, location: str) -> bytes | None:
+        if isinstance(name, str) and name in self.files:
+            return self.files[name]
         path = self.path(name, location)
         if path is None:
             return None
-        if name not in self.files:
-            try:
-                self.files[name] = path.read_bytes()
-            except OSError:
-                self.files[name] = None
-                self.issue('missing_file', location, f'Cannot read {name}')
+        try:
+            self.files[name] = path.read_bytes()
+        except OSError:
+            self.files[name] = None
+            self.issue('missing_file', location, f'Cannot read {name}')
         return self.files[name]
 
     def obj(self, name: str, location: str):

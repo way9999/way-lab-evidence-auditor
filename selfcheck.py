@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import json
 from pathlib import Path
 import subprocess
@@ -23,8 +24,9 @@ else:
 
 
 def snapshot(root: Path) -> dict:
-    return {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in sorted(root.rglob('*')) if p.is_file()}
+    return {(Path(folder) / name).relative_to(root).as_posix():
+            hashlib.sha256((Path(folder) / name).read_bytes()).hexdigest()
+            for folder, _, names in os.walk(root) for name in names}
 
 
 def run(output: Path) -> dict:
