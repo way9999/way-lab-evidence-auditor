@@ -80,6 +80,20 @@ LINE_ENDINGS = {
 }
 CASES.update({name: values[3] for name, values in LINE_ENDINGS.items()})
 
+URL_CONTROLS = {
+    'leading-nul': '\0https://example.invalid/oracle',
+    'leading-soh': '\x01https://example.invalid/oracle',
+    'leading-del': '\x7fhttps://example.invalid/oracle',
+    'path-soh': 'https://example.invalid/a\x01b',
+    'path-del': 'https://example.invalid/a\x7fb',
+    'path-tab': 'https://example.invalid/a\tb',
+    'path-lf': 'https://example.invalid/a\nb',
+    'path-cr': 'https://example.invalid/a\rb',
+    'encoded': 'https://example.invalid/a%00%01%7f%09%0A%0db',
+}
+CASES.update(('url-control-' + name, None if name == 'encoded' else 'invalid_source_locator')
+             for name in URL_CONTROLS)
+
 
 def build(root: Path, case: str):
     root.mkdir(parents=True, exist_ok=False)
@@ -139,6 +153,8 @@ def build(root: Path, case: str):
                     'zero': 'example.invalid:0', 'max': 'example.invalid:65535',
                     'ipv6': '[2001:db8::1]:443'}[case.removeprefix('url-port-')]
         source['canonical_locator'] = 'https://' + endpoint + '/oracle'
+    elif case.startswith('url-control-'):
+        source['canonical_locator'] = URL_CONTROLS[case.removeprefix('url-control-')]
     if case.startswith('evidence-type-'):
         value = {'array': [], 'object': {}, 'null': None, 'number': 1, 'boolean': True,
                  'blank': ' ', 'missing': None, 'unknown': 'unrecognized-kind'}[case.removeprefix('evidence-type-')]
@@ -194,7 +210,7 @@ def build(root: Path, case: str):
             other.parent.mkdir(parents=True)
             other.write_bytes(path.read_bytes())
             quotes[-1]['local_path'] = 'raw/projects/unrelated/metadata.json'
-    elif case not in ('pristine', 'nul-manifest-path', 'jsonl-crlf', 'json-nested-control') and case not in LINE_ENDINGS and not case.startswith(('multiline-', 'url-port-', 'evidence-type-', 'text-', 'inline-', 'wrong-line-', 'deep-', 'duplicate-')):
+    elif case not in ('pristine', 'nul-manifest-path', 'jsonl-crlf', 'json-nested-control') and case not in LINE_ENDINGS and not case.startswith(('multiline-', 'url-port-', 'url-control-', 'evidence-type-', 'text-', 'inline-', 'wrong-line-', 'deep-', 'duplicate-')):
         raise ValueError(case)
     for name, rows in (('sources', sources), ('evidence', quotes), ('claims', [claim])):
         newline = '\r\n' if case == 'jsonl-crlf' else '\n'

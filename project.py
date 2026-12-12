@@ -283,10 +283,12 @@ def audit(root: Path) -> dict:
     for source, location in sources:
         locator = source.get('canonical_locator')
         try:
-            parsed = urlsplit(locator) if isinstance(locator, str) else None
+            # urlsplit strips some raw controls; reject them before parsing, not after normalization.
+            clean = isinstance(locator, str) and not any(c.isspace() or c < '\x20' or c == '\x7f' for c in locator)
+            parsed = urlsplit(locator) if clean else None
             if parsed is not None:
                 parsed.port  # urlsplit validates port syntax/range lazily, when this property is read.
-            valid_url = parsed and parsed.scheme in ('http', 'https') and parsed.hostname and not any(c.isspace() for c in locator)
+            valid_url = parsed and parsed.scheme in ('http', 'https') and parsed.hostname
         except ValueError:
             valid_url = False
         if not valid_url:
