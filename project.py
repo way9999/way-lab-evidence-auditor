@@ -290,6 +290,10 @@ def audit(root: Path) -> dict:
     for row, location in evidence:
         source = work.reference(row.get('source_id'), source_index, location, 'source')
         kind = row.get('evidence_type')
+        if not isinstance(kind, str) or not kind.strip():
+            work.read(row.get('local_path'), location)
+            work.issue('invalid_evidence_type', location, 'Expected a nonempty evidence_type string')
+            continue
         if kind == 'direct_quote':
             work.quote(row, location)
         elif kind == 'data_point':

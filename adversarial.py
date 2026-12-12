@@ -43,8 +43,16 @@ CASES = {
     'url-port-zero': None,
     'url-port-max': None,
     'url-port-ipv6': None,
+    'evidence-type-array': 'invalid_evidence_type',
+    'evidence-type-object': 'invalid_evidence_type',
+    'evidence-type-null': 'invalid_evidence_type',
+    'evidence-type-number': 'invalid_evidence_type',
+    'evidence-type-boolean': 'invalid_evidence_type',
+    'evidence-type-blank': 'invalid_evidence_type',
+    'evidence-type-missing': 'invalid_evidence_type',
+    'evidence-type-unknown': 'unsupported_evidence_type',
 }
-WARNING_CASES = {'metadata-unbound', 'metadata-substitution'}
+WARNING_CASES = {'metadata-unbound', 'metadata-substitution', 'evidence-type-unknown'}
 
 
 def build(root: Path, case: str):
@@ -78,6 +86,12 @@ def build(root: Path, case: str):
                     'zero': 'example.invalid:0', 'max': 'example.invalid:65535',
                     'ipv6': '[2001:db8::1]:443'}[case.removeprefix('url-port-')]
         source['canonical_locator'] = 'https://' + endpoint + '/oracle'
+    if case.startswith('evidence-type-'):
+        value = {'array': [], 'object': {}, 'null': None, 'number': 1, 'boolean': True,
+                 'blank': ' ', 'missing': None, 'unknown': 'unrecognized-kind'}[case.removeprefix('evidence-type-')]
+        evidence['evidence_type'] = value
+        if case == 'evidence-type-missing':
+            del evidence['evidence_type']
     if case == 'nul-source-path':
         source['raw_file'] = 'raw/invalid\0.json'
     elif case == 'nul-evidence-path':
@@ -123,7 +137,7 @@ def build(root: Path, case: str):
             other.parent.mkdir(parents=True)
             other.write_bytes(path.read_bytes())
             quotes[-1]['local_path'] = 'raw/projects/unrelated/metadata.json'
-    elif case not in ('pristine', 'nul-manifest-path', 'jsonl-crlf') and not case.startswith(('multiline-', 'url-port-')):
+    elif case not in ('pristine', 'nul-manifest-path', 'jsonl-crlf') and not case.startswith(('multiline-', 'url-port-', 'evidence-type-')):
         raise ValueError(case)
     for name, rows in (('sources', sources), ('evidence', quotes), ('claims', [claim])):
         newline = '\r\n' if case == 'jsonl-crlf' else '\n'
