@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import base64
 from contextlib import redirect_stderr, redirect_stdout
+from functools import cache
 import hashlib
 import io
 import json
 from pathlib import Path
-import runpy
 import sys
 
 if __package__:
@@ -104,6 +104,15 @@ URL_SYNTAX = {
     'percent-fragment': ('https://example.invalid/a#%Z0', False),
     'encoded': ('https://example.invalid/a%5Cb%25?q=%00#%7f', True),
 }
+for component, template in (('host', 'https://a{}b.invalid/'), ('path', 'https://example.invalid/a{}b'),
+                            ('query', 'https://example.invalid/?q=a{}b'), ('fragment', 'https://example.invalid/#a{}b')):
+    for name, character in (('pipe', '|'), ('caret', '^'), ('backtick', '`'), ('angle', '<'),
+                            ('brace', '{'), ('bracket', '['), ('quote', '"')):
+        URL_SYNTAX[component + '-' + name] = (template.format(character), False)
+URL_SYNTAX['component-delimiters'] = ("https://user:password@example.invalid:443/a:@!$&'()*+,;=-._~?q=a/b?c#d/e?f", True)
+URL_SYNTAX['encoded-reserved'] = ('https://example.invalid/a%7Cb%5B%5D?q=%22#%7B%7D', True)
+URL_SYNTAX['encoded-unicode'] = ('https://example.invalid/%C3%A9', True)
+URL_SYNTAX['raw-unicode'] = ('https://example.invalid/\u00e9', False)
 CASES.update(('url-syntax-' + name, None if valid else 'invalid_source_locator')
              for name, (_, valid) in URL_SYNTAX.items())
 for slot in ('source', 'evidence', 'claim', 'capture', 'manifest', 'projection', 'metadata'):
@@ -119,9 +128,27 @@ NUMBER_CASES = {
     'integer-vs-decimal': ('17', '17.0', False),
     'boolean-vs-integer': ('false', '0', False),
 }
+NUMBER_CASES.update({
+    'nested-bool': ('[1]', '[true]', False),
+    'nested-decimal': ('{"n":1}', '{"n":1.0}', False),
+    'nested-equal': ('{"n":[1.00,false]}', '{"n":[1e0,false]}', True),
+    'nested-key-missing': ('{"n":1}', '{"m":1}', False),
+    'nested-list-length': ('[1,2]', '[1]', False),
+    'nested-order': ('[1,2]', '[2,1]', False),
+    'nested-object-order': ('{"a":1,"b":[false]}', '{"b":[false],"a":1}', True),
+})
 CASES.update(('number-' + name, None if valid else 'data_point_mismatch')
              for name, (_, _, valid) in NUMBER_CASES.items())
 CASES['constant-string-control'] = None
+FRAMING = {'vtab': '\v', 'formfeed': '\f', 'nel': '\x85', 'nbsp': '\xa0',
+           'u2028': '\u2028', 'u2029': '\u2029', 'ascii': ' \t\r'}
+for table in ('sources', 'evidence', 'claims'):
+    for name in FRAMING:
+        CASES[f'framing-{table}-{name}'] = None if name == 'ascii' else 'invalid_json'
+ALIASES = {'dot': './raw/projects/oracle/metadata.json',
+           'interior-dot': 'raw/projects/./oracle/metadata.json',
+           'double-slash': 'raw//projects/oracle/metadata.json'}
+CASES.update(('metadata-alias-' + name, None) for name in ALIASES)
 
 
 def build(root: Path, case: str):
@@ -224,7 +251,7 @@ def build(root: Path, case: str):
         path = root / local
         path.write_text(json.dumps({'response': metadata}), encoding='utf-8')
         registered = (case in ('metadata-registered', 'metadata-hash-mismatch', 'duplicate-projection')
-                      or case.startswith(('deep-quote-', 'number-', 'constant-projection-', 'constant-metadata-')))
+                      or case.startswith(('metadata-alias-', 'deep-quote-', 'number-', 'constant-projection-', 'constant-metadata-')))
         if registered:
             sources.append(dict(source_id='metadata-source', canonical_locator='https://example.invalid/oracle',
                                 raw_file=local, sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
@@ -235,6 +262,8 @@ def build(root: Path, case: str):
                            evidence_type='data_point', local_path=local, locator='GitHub repository metadata',
                            line=None, quote=json.dumps(dict(id=metadata['id'], full_name=metadata['full_name'],
                                                            archived=metadata['archived'], license_spdx_api='MIT'))))
+        if case.startswith('metadata-alias-'):
+            quotes[-1]['local_path'] = ALIASES[case.removeprefix('metadata-alias-')]
         claim['evidence_ids'].append('metadata')
         if registered:
             claim['source_ids'].append('metadata-source')
@@ -256,12 +285,16 @@ def build(root: Path, case: str):
             other.parent.mkdir(parents=True)
             other.write_bytes(path.read_bytes())
             quotes[-1]['local_path'] = 'raw/projects/unrelated/metadata.json'
-    elif case not in ('pristine', 'nul-manifest-path', 'jsonl-crlf', 'json-nested-control') and case not in LINE_ENDINGS and not case.startswith(('multiline-', 'url-port-', 'url-control-', 'url-syntax-', 'evidence-type-', 'text-', 'inline-', 'wrong-line-', 'deep-', 'duplicate-', 'constant-')):
+    elif case not in ('pristine', 'nul-manifest-path', 'jsonl-crlf', 'json-nested-control') and case not in LINE_ENDINGS and not case.startswith(('multiline-', 'url-port-', 'url-control-', 'url-syntax-', 'evidence-type-', 'text-', 'inline-', 'wrong-line-', 'deep-', 'duplicate-', 'constant-', 'framing-')):
         raise ValueError(case)
     for name, rows in (('sources', sources), ('evidence', quotes), ('claims', [claim])):
         newline = '\r\n' if case == 'jsonl-crlf' else '\n'
         (root / (name + '.jsonl')).write_bytes(''.join(
             json.dumps(row, ensure_ascii=not case.startswith('json-unicode-')) + newline for row in rows).encode('utf-8'))
+    if case.startswith('framing-'):
+        _, table, name = case.split('-', 2)
+        with (root / (table + '.jsonl')).open('ab') as stream:
+            stream.write(FRAMING[name].encode('utf-8') + b'\n')
     if case == 'nul-manifest-path':
         (root / 'input_hashes.json').write_text(json.dumps({'invalid\0': '0' * 64}), encoding='utf-8')
     elif case.startswith('deep-manifest-'):
@@ -320,6 +353,12 @@ def matches(report: dict, case: str, expected: str | None) -> bool:
             and report['issue_counts'].get(expected, 0) > 0)
 
 
+@cache
+def _entry_code(cli: Path):
+    # One immutable release script per run; execute it in a fresh namespace for each case.
+    return compile(cli.read_bytes(), str(cli), 'exec')
+
+
 def invoke_cli(cli: Path, *arguments: str):
     """Exercise the script entry point without one interpreter startup per case."""
     stdout, stderr = io.StringIO(), io.StringIO()
@@ -328,7 +367,8 @@ def invoke_cli(cli: Path, *arguments: str):
         sys.argv = [str(cli), *map(str, arguments)]
         with redirect_stdout(stdout), redirect_stderr(stderr):
             try:
-                runpy.run_path(str(cli), run_name='__main__')
+                exec(_entry_code(cli), {'__name__': '__main__', '__file__': str(cli), '__package__': None,
+                                        '__cached__': None, '__spec__': None})
             except SystemExit as exit:
                 code = exit.code
             else:

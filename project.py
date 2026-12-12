@@ -42,6 +42,48 @@ def _json_loads(data):
     return json.loads(data, object_pairs_hook=_unique_object,
                       parse_constant=_reject_constant, parse_float=_decimal)
 
+def _json_equal(left, right) -> bool:
+    """Compare JSON recursively without bool/int or integer/decimal coercion."""
+    pending = [(left, right)]
+    while pending:
+        left, right = pending.pop()
+        if type(left) is not type(right):
+            return False
+        if isinstance(left, dict):
+            if left.keys() != right.keys():
+                return False
+            pending.extend((value, right[key]) for key, value in left.items())
+        elif isinstance(left, list):
+            if len(left) != len(right):
+                return False
+            pending.extend(zip(left, right))
+        elif left != right:
+            return False
+    return True
+
+
+_URI_ATOM = r"(?:[A-Za-z0-9._~!$&'()*+,;=-]|%[0-9A-Fa-f]{2})"
+
+
+def _valid_locator(locator) -> bool:
+    if not isinstance(locator, str) or any(c <= ' ' or c >= '\x7f' for c in locator):
+        return False
+    try:
+        parsed = urlsplit(locator)
+        parsed.port  # Validate port syntax/range without connecting.
+        if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+            return False
+        # RFC 3986: brackets belong only to IP literals, not path/query/fragment.
+        authority = rf'(?:{_URI_ATOM}|:)*@'
+        host = rf'(?:{_URI_ATOM}+|\[[A-Za-z0-9:.%_-]+\])'
+        if not re.fullmatch(rf'(?:{authority})?{host}(?::[0-9]*)?', parsed.netloc):
+            return False
+        return (re.fullmatch(rf'(?:{_URI_ATOM}|[:@/])*', parsed.path) is not None
+                and re.fullmatch(rf'(?:{_URI_ATOM}|[:@/?])*', parsed.query) is not None
+                and re.fullmatch(rf'(?:{_URI_ATOM}|[:@/?])*', parsed.fragment) is not None)
+    except ValueError:
+        return False
+
 
 
 class _Audit:
@@ -104,7 +146,7 @@ class _Audit:
             self.issue('invalid_utf8', name, 'JSONL must be UTF-8')
             return rows, index
         for line, value in enumerate(text.split('\n'), 1):
-            if not value.strip():
+            if not value.strip(' \t\r'):
                 continue
             location = f'{name}:{line}'
             try:
@@ -140,7 +182,10 @@ class _Audit:
         if pair in self.bound_paths:
             return
         self.bound_paths.add(pair)
-        if local == raw:
+        raw_path, local_path = self.path(raw, location), self.path(local, location)
+        if raw_path is None or local_path is None:
+            return
+        if raw_path == local_path:
             return
         rp, lp = PurePosixPath(raw), PurePosixPath(local)
         if kind == 'data_point' and rp.parts[:2] == ('raw', 'projects'):
@@ -259,7 +304,7 @@ class _Audit:
         license_data = response.get('license')
         expected = {k: response.get(k) for k in ('archived', 'full_name', 'id')}
         expected['license_spdx_api'] = license_data.get('spdx_id') if isinstance(license_data, dict) else None
-        if any(type(quote[k]) is not type(expected[k]) or quote[k] != expected[k] for k in keys):
+        if not _json_equal(quote, expected):
             self.issue('data_point_mismatch', location, 'Quoted metadata projection differs from the capture')
         else:
             self.checked_data_points += 1
@@ -300,18 +345,7 @@ def audit(root: Path) -> dict:
             work.issue('empty_table', name + '.jsonl', 'At least one record is required')
     for source, location in sources:
         locator = source.get('canonical_locator')
-        try:
-            # urlsplit strips some raw controls; reject them before parsing, not after normalization.
-            clean = (isinstance(locator, str) and '\\' not in locator
-                     and not any(c.isspace() or c < '\x20' or c == '\x7f' for c in locator)
-                     and not re.search(r'%(?![0-9A-Fa-f]{2})', locator))
-            parsed = urlsplit(locator) if clean else None
-            if parsed is not None:
-                parsed.port  # urlsplit validates port syntax/range lazily, when this property is read.
-            valid_url = parsed and parsed.scheme in ('http', 'https') and parsed.hostname
-        except ValueError:
-            valid_url = False
-        if not valid_url:
+        if not _valid_locator(locator):
             work.issue('invalid_source_locator', location, 'Expected an HTTP(S) canonical locator; it will not be fetched')
         raw = source.get('raw_file')
         data = work.read(raw, location)
