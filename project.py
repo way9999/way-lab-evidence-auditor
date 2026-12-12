@@ -108,6 +108,7 @@ class _Audit:
         self.files: dict[str, bytes | None] = {}
         self.paths: dict[str, Path] = {}
         self.objects: dict[str, object] = {}
+        self.decoded_captures: dict[str, bytes | None] = {}
         self.checked_quotes = 0
         self.checked_data_points = 0
         self.bound_paths: set[tuple[int, str, str]] = set()
@@ -193,11 +194,28 @@ class _Audit:
             return None
         return index[value]
 
+    def decode_capture(self, raw: str, location: str) -> bytes | None:
+        if raw not in self.decoded_captures:
+            self.decoded_captures[raw] = None
+            captured = self.obj(raw, location)
+            response = captured.get('response') if isinstance(captured, dict) else None
+            if not isinstance(response, dict) or response.get('encoding') != 'base64':
+                self.issue('provenance_unverified', location, 'Unsupported captured document encoding', 'warning')
+            else:
+                content = response.get('content')
+                try:
+                    if not isinstance(content, str):
+                        raise ValueError('content')
+                    self.decoded_captures[raw] = base64.b64decode(''.join(content.split()), validate=True)
+                except (ValueError, binascii.Error):
+                    self.issue('invalid_capture', location, 'Invalid base64 content')
+        return self.decoded_captures[raw]
+
     def binding(self, source: dict, local: str, location: str, kind: str):
         raw = source.get('raw_file')
         if not isinstance(raw, str):
             return
-        # Binding also depends on evidence kind and this source's registered blob hash.
+        # Binding depends on the source record, local representation and evidence kind.
         pair = (id(source), local, kind)
         if pair in self.bound_paths:
             return
@@ -222,25 +240,12 @@ class _Audit:
             if lp != folder / expected_name:
                 self.issue('source_substitution', location, 'Derived document does not belong to the source capture')
                 return
-            captured = self.obj(raw, location)
-            response = captured.get('response') if isinstance(captured, dict) else None
-            if not isinstance(response, dict) or response.get('encoding') != 'base64':
-                self.issue('provenance_unverified', location, 'Unsupported captured document encoding', 'warning')
-                return
-            content = response.get('content')
-            try:
-                if not isinstance(content, str):
-                    raise ValueError('content')
-                decoded = base64.b64decode(''.join(content.split()), validate=True)
-            except (ValueError, binascii.Error):
-                self.issue('invalid_capture', location, 'Invalid base64 content')
+            decoded = self.decode_capture(raw, location)
+            if decoded is None:
                 return
             derived = self.read(local, location)
             if derived is not None and derived != decoded:
                 self.issue('derived_mismatch', location, 'Derived bytes differ from the decoded captured document')
-            blob = source.get('git_blob_sha')
-            if blob is not None and blob != hashlib.sha1(b'blob ' + str(len(decoded)).encode() + b'\0' + decoded).hexdigest():
-                self.issue('blob_hash_mismatch', location, 'Decoded content differs from the registered Git blob SHA')
             return
         if rp.parts[:2] == ('raw', 'web'):
             expected = PurePosixPath('derived', 'web', rp.stem + '.txt')
@@ -307,8 +312,8 @@ class _Audit:
         if row.get('locator') != 'GitHub repository metadata':
             self.issue('unsupported_locator', location, 'Computed or unknown data-point locator is not verified', 'warning')
             return
-        if row.get('line') is not None:
-            self.issue('invalid_locator', location, 'Metadata data points must have a null line')
+        if 'line' not in row or row['line'] is not None:
+            self.issue('invalid_locator', location, 'Metadata data points require an explicit null line')
         if not isinstance(local, str):
             return
         obj = self.obj(local, location)
@@ -374,6 +379,15 @@ def audit(root: Path) -> dict:
             work.issue('invalid_hash', location, 'Missing or invalid capture SHA-256')
         elif data is not None and digest(data) != expected:
             work.issue('hash_mismatch', location, 'Captured bytes differ from the registered SHA-256')
+        if isinstance(raw, str) and data is not None:
+            path = PurePosixPath(raw)
+            blob = source.get('git_blob_sha')
+            if (path.parts[:2] == ('raw', 'projects') and path.name in ('readme.json', 'license.json')) or blob is not None:
+                decoded = work.decode_capture(raw, location)
+                if decoded is not None and blob is not None:
+                    actual = hashlib.sha1(b'blob ' + str(len(decoded)).encode() + b'\0' + decoded).hexdigest()
+                    if blob != actual:
+                        work.issue('blob_hash_mismatch', location, 'Decoded content differs from the registered Git blob SHA')
     for row, location in evidence:
         source = work.reference(row.get('source_id'), source_index, location, 'source')
         kind = row.get('evidence_type')

@@ -21,8 +21,14 @@ RECIPES = {
     'capture-substitution': 'derived_mismatch', 'derived-substitution': 'derived_mismatch',
     'source-substitution': 'source_substitution', 'newline-change': 'derived_mismatch',
     'unbound-metadata': 'provenance_unverified', 'web-extract': 'provenance_unverified',
+    'blob-raw-valid': None, 'blob-alias-valid': None, 'blob-unused-valid': None,
+    'blob-raw-corrupt': 'blob_hash_mismatch', 'blob-alias-corrupt': 'blob_hash_mismatch',
+    'blob-unused-corrupt': 'blob_hash_mismatch', 'blob-shared-source': 'blob_hash_mismatch',
+    'blob-unused-invalid-base64': 'invalid_capture', 'blob-unused-missing-content': 'invalid_capture',
+    'blob-unused-unsupported': 'provenance_unverified',
+    'metadata-null': None, 'metadata-missing-line': 'invalid_locator', 'metadata-bool-line': 'invalid_locator',
 }
-WARNINGS = {'unbound-metadata', 'web-extract'}
+WARNINGS = {'unbound-metadata', 'web-extract', 'blob-unused-unsupported'}
 
 
 def encode(value):
@@ -44,7 +50,8 @@ def build(root: Path, recipe: str, token: str):
         files[raw] = capture(text)
         files[f'derived/projects/{name}/README.md'] = text
         sources.append(dict(source_id=name, canonical_locator=f'https://example.invalid/{name}',
-                            raw_file=raw, sha256=hashlib.sha256(files[raw]).hexdigest()))
+                            raw_file=raw, sha256=hashlib.sha256(files[raw]).hexdigest(),
+                            git_blob_sha=hashlib.sha1(b'blob %d\0' % len(text) + text).hexdigest()))
     evidence = dict(evidence_id='excerpt', source_id='alpha', evidence_type='direct_quote',
                     local_path='derived/projects/alpha/README.md', locator='README.md:L2',
                     line=2, quote='Shared exact excerpt.')
@@ -63,6 +70,7 @@ def build(root: Path, recipe: str, token: str):
         files[sources[0]['raw_file']] = capture(replacement)
         files[evidence['local_path']] = replacement
         sources[0]['sha256'] = hashlib.sha256(files[sources[0]['raw_file']]).hexdigest()
+        sources[0]['git_blob_sha'] = hashlib.sha1(b'blob %d\0' % len(replacement) + replacement).hexdigest()
     elif recipe == 'missing-capture':
         del files[sources[0]['raw_file']]
     elif recipe == 'altered-capture':
@@ -89,7 +97,42 @@ def build(root: Path, recipe: str, token: str):
         files[raw] = b'<p>Shared exact excerpt.</p>'
         files[local] = b'Shared exact excerpt.\n'
         sources[0].update(raw_file=raw, sha256=hashlib.sha256(files[raw]).hexdigest())
+        del sources[0]['git_blob_sha']
         evidence.update(local_path=local, locator='extracted text:L1', line=1)
+    elif recipe.startswith('blob-'):
+        if recipe.startswith('blob-unused-'):
+            # Alpha remains registered, but no evidence or claim references it.
+            evidence.update(source_id='beta', local_path='derived/projects/beta/README.md')
+            claim['source_ids'] = ['beta']
+        elif recipe.startswith(('blob-raw-', 'blob-alias-')):
+            evidence.update(local_path=('./' if recipe.startswith('blob-alias-') else '') + sources[0]['raw_file'],
+                            locator='readme.json:L1', line=1, quote='base64')
+        if recipe.endswith('-corrupt'):
+            sources[0]['git_blob_sha'] = '0' * 40
+        elif recipe == 'blob-shared-source':
+            sources.append(dict(sources[0], source_id='alias', git_blob_sha='0' * 40))
+        elif recipe in ('blob-unused-invalid-base64', 'blob-unused-missing-content', 'blob-unused-unsupported'):
+            response = {'encoding': 'base64', 'content': '!invalid!'}
+            if recipe == 'blob-unused-missing-content':
+                del response['content']
+            elif recipe == 'blob-unused-unsupported':
+                response['encoding'] = 'unknown'
+            raw = sources[0]['raw_file']
+            files[raw] = encode({'response': response})
+            sources[0]['sha256'] = hashlib.sha256(files[raw]).hexdigest()
+    elif recipe.startswith('metadata-'):
+        local = 'raw/projects/alpha/metadata.json'
+        projection = dict(archived=False, full_name='synthetic/alpha', id=17, license_spdx_api='MIT')
+        files[local] = encode({'response': dict(archived=False, full_name='synthetic/alpha', id=17,
+                                               license={'spdx_id': 'MIT'})})
+        sources[0].update(raw_file=local, sha256=hashlib.sha256(files[local]).hexdigest())
+        del sources[0]['git_blob_sha']
+        evidence.update(evidence_type='data_point', local_path=local, locator='GitHub repository metadata',
+                        line=None, quote=encode(projection).decode())
+        if recipe == 'metadata-missing-line':
+            del evidence['line']
+        elif recipe == 'metadata-bool-line':
+            evidence['line'] = False
     elif recipe != 'pristine':
         raise ValueError(recipe)
     files.update({'sources.jsonl': b''.join(map(encode, sources)),
