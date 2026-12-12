@@ -5,6 +5,7 @@ import argparse
 import base64
 import binascii
 from collections import Counter
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
@@ -23,6 +24,23 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict:
             raise ValueError('Duplicate JSON object member')
         result[key] = value
     return result
+
+
+def _reject_constant(token: str):
+    raise ValueError('Non-JSON numeric constant: ' + token)
+
+
+def _decimal(token: str) -> Decimal:
+    try:
+        return Decimal(token)
+    except InvalidOperation as error:
+        raise ValueError('JSON decimal exceeds supported exponent range') from error
+
+
+def _json_loads(data):
+    # Preserve decimal values without binary rounding; keep integers and booleans distinct.
+    return json.loads(data, object_pairs_hook=_unique_object,
+                      parse_constant=_reject_constant, parse_float=_decimal)
 
 
 
@@ -69,7 +87,7 @@ class _Audit:
             if data is None:
                 return None
             try:
-                self.objects[name] = json.loads(data, object_pairs_hook=_unique_object)
+                self.objects[name] = _json_loads(data)
             except (ValueError, UnicodeError, RecursionError):
                 self.issue('invalid_json', location, f'Invalid JSON in {name}')
                 self.objects[name] = None
@@ -90,7 +108,7 @@ class _Audit:
                 continue
             location = f'{name}:{line}'
             try:
-                row = json.loads(value, object_pairs_hook=_unique_object)
+                row = _json_loads(value)
             except (ValueError, RecursionError):
                 self.issue('invalid_json', location, 'Invalid JSONL record')
                 continue
@@ -231,7 +249,7 @@ class _Audit:
         obj = self.obj(local, location)
         response = obj.get('response') if isinstance(obj, dict) else None
         try:
-            quote = json.loads(row.get('quote', ''), object_pairs_hook=_unique_object)
+            quote = _json_loads(row.get('quote', ''))
         except (ValueError, TypeError, RecursionError):
             quote = None
         keys = {'archived', 'full_name', 'id', 'license_spdx_api'}
@@ -260,7 +278,7 @@ def verify_inputs(root: Path, manifest_path: Path) -> dict:
     """Verify an explicitly supplied trusted manifest; names are relative to root."""
     work = _Audit(root)
     try:
-        manifest = json.loads(manifest_path.read_bytes(), object_pairs_hook=_unique_object)
+        manifest = _json_loads(manifest_path.read_bytes())
     except (OSError, ValueError, UnicodeError, RecursionError):
         work.issue('invalid_manifest', 'input_hashes.json', 'Manifest is missing or invalid JSON')
         manifest = None
@@ -284,7 +302,9 @@ def audit(root: Path) -> dict:
         locator = source.get('canonical_locator')
         try:
             # urlsplit strips some raw controls; reject them before parsing, not after normalization.
-            clean = isinstance(locator, str) and not any(c.isspace() or c < '\x20' or c == '\x7f' for c in locator)
+            clean = (isinstance(locator, str) and '\\' not in locator
+                     and not any(c.isspace() or c < '\x20' or c == '\x7f' for c in locator)
+                     and not re.search(r'%(?![0-9A-Fa-f]{2})', locator))
             parsed = urlsplit(locator) if clean else None
             if parsed is not None:
                 parsed.port  # urlsplit validates port syntax/range lazily, when this property is read.

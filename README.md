@@ -51,6 +51,20 @@ Iteration 20 retains all audit consumer regressions and the six-file standalone 
 Iteration 21 fixes raw URL controls before parsing: C0, DEL and whitespace are rejected before `urlsplit` can strip them. Percent-encoded controls remain encoded and accepted; no network request or URL decoding is performed. The latest supplied independent oracle (seed 20132026) reproduced three accepted corruptions before the fix, with 0/26 false positives, 3/46 missed corruptions and no crashes across 72 cases. Its eight complete/truncated deep-JSON cases already returned structured rejections on the current baseline, so no new decoder fix is claimed. The public regression corpus adds eight raw-control corruptions and one percent-encoded control; each checks API, script-entry JSON/exit status and input immutability. Run the commands below for current measurements. Independent feedback, regression cases and private snapshot measurements have distinct, overlapping scopes; do not pool denominators or infer truth or demand.
 
 
+Iteration 22 leaves the audit API and all existing consumer regressions unchanged. A separate private copied-queue experiment uses a typed memory model and bounded exhaustive serialization of three-process mixed-operation histories. Neither the copied implementation nor challenge data is part of this release. Queue outcomes do not contribute to audit false-positive or missed-corruption rates. Run the commands below for current synthetic audit results; the historical real snapshot measurements above remain scoped, with no independently labeled real accuracy or demand claim.
+
+Iteration 23 fixes independently reproduced non-JSON constants, lossy metadata decimal comparison, and raw URI backslashes/malformed percent escapes. Before repair, one supplied 89-case corpus measured false positives 0/26 and misses 23/63; a separate 75-case corpus measured false positives 0/18 and misses 14/57, plus one diagnostic mismatch. Neither crashed; previously fixed raw URL controls already passed. These overlapping synthetic corpora are not pooled and do not measure real accuracy or demand. Current results are produced by the commands below.
+
+All JSON decode boundaries now reject bare NaN/Infinity/-Infinity, including unused fields; quoted strings remain valid. Decimal and exponent tokens use standard-library Decimal without binary rounding, preserving unequal large/fractional/overflowing values. Integer, decimal and boolean categories remain distinct; equal decimals with different exponent/trailing-zero spellings match. Unrepresentable decimal exponents return structured JSON diagnostics. Raw URI backslashes and percent signs not followed by two hexadecimal digits are rejected in every component; encoded controls/backslashes remain encoded, never fetched or decoded. Selfcheck retains previous regressions and adds table/capture/manifest/projection constants, exact numeric controls/mutations and URI syntax cases through API and script entry points, with immutable-input assertions.
+
+Iteration 24 retains the audit implementation and every consumer regression. The private workspace independently tests a copied SQLite queue, including BEGIN/COMMIT lock-failure atomicity and same-connection retries; neither the target nor its challenge artifacts are distributed here. Queue results are excluded from audit-accuracy denominators. Run the isolated commands below for current synthetic provenance results. Historical private measurements remain explicitly scoped; no independently labeled real accuracy, factual truth or demand is claimed.
+
+Iteration 24 observed synthetic execution: workspace and an isolated six-file copy both passed all checks, with **0/49 false positives** and **0/131 missed corruptions**. Internal check times were **19.060 seconds** and **21.112 seconds** in single local executions, not latency guarantees. The private snapshot retained 59 sources, 152 evidence records and 68 claims; all **165/165** trusted input hashes matched before/after. A single audit took **0.322 seconds**, verifying 107 quotations and 43 metadata projections while reporting **4 structural errors and 52 warnings**. Real false-positive/miss rates remain unknown without independent labels. Queue challenges are separate from these measurements; no publishing was performed.
+
+Iteration 25 replays two supplied independent corpora unchanged against isolated copies of the current implementation: **89/89** (26 controls, 63 corruptions, seed 24132026) and **94/94** (26 controls, 68 corruptions, seed 18132026), with no false positives, misses or crashes. The latter includes seven real CLI calls. These confirm existing strict JSON, exact numeric and URL fixes, not a new accuracy improvement. Overlapping denominators are not pooled; real accuracy remains unknown.
+
+The release adds `byte_oracle.py`: 48 seeded synthetic cases (12 controls, 36 corruptions, seed 25132026), deriving expected quotation validity by enumerating UTF-8 byte offsets and physical LF starts rather than the auditor's string/regex locator. Paired cases cover LF/CRLF, Unicode/control content, presence/absence of final LF, full multiline quotes, inline excerpts, absent text, displaced locators and offset multiline starts. Every case checks API, in-process script-entry JSON/exit status and input hashes. Selfcheck includes all cases and retains its four real CLI subprocess checks. No new audit implementation change or observed audit defect is claimed. Synthetic integrity checks do not establish demand, truth or real-corpus accuracy.
+
 ## Isolated quick start
 
 Python 3.10+; no dependencies. Copy this directory's contents into an otherwise empty directory. All commands below work without private data or sibling paths:
@@ -62,6 +76,7 @@ python selfcheck.py
 python selfcheck.py --output check-results
 python -m py_compile project.py selfcheck.py fixtures.py
 python adversarial.py --output independent-results
+python byte_oracle.py --output byte-results
 ```
 
 `example` and `check-results` must not exist beforehand. `fixtures.py` is the small synthetic provenance fixture generator distributed with the release. Default selfcheck uses and removes a temporary directory. `--output` retains each separate case and its complete report, CLI logs, manifest checks, and `measurements.json`.
@@ -95,6 +110,8 @@ IDs must be nonempty and unique within each table. References must resolve; a cl
 
 JSON objects must not contain duplicate member names at any nesting level, even if their values match or names use different escape spellings. Names are compared after JSON escape decoding; no Unicode normalization is applied. Reusing a name in distinct objects remains valid.
 
+Bare NaN/Infinity/-Infinity are invalid JSON. Decimal/exponent tokens are compared without binary floating-point rounding; integer versus decimal and boolean versus integer remain distinct. JSON number spelling is not a byte quotation: mathematically equal decimals may use different trailing zeros or exponents.
+
 For `direct_quote`, use a positive one-based `line` and `filename:Lstart` or `filename:Lstart-Lend`. Lines are delimited only by LF, retaining CRLF bytes; standalone CR and Unicode/control separators are line content, not new lines. Empty files have no lines, and a trailing LF does not create another empty line. Exact excerpts of an anchored line are supported. Quotes crossing LF must start at the beginning of the anchored line; single-line excerpts (including standalone CR) may start within it. Whitespace, Unicode and newline bytes are never normalized. Filename labels must match the local file; compatibility labels are `LICENSE` / `LICENSE.md` for `LICENSE.txt`, and `extracted text` for `derived/web/*.txt`.
 
 Captured documents at `raw/projects/NAME/readme.json` or `license.json` contain `response.encoding = base64` and `response.content`. Their derived paths are respectively `derived/projects/NAME/README.md` and `LICENSE.txt`. Decoded bytes must match the derived file; optional `git_blob_sha` is checked using Git blob hashing. The synthetic generator shows this format. Distinct captures with the same quoted text cannot be substituted merely because the quote still matches.
@@ -117,7 +134,7 @@ The scope differs from file/line or symbol citation resolution: this tool checks
 - Web capture-to-extracted-text mapping is checked, but HTML extraction is not reproduced; this yields `provenance_unverified` warnings.
 - Unknown computed statistics are not recomputed; warnings keep `complete` false.
 - No semantic entailment, context, author identity, legal interpretation, demand validation, or factual truth assessment.
-- URL syntax, including explicit port syntax/range (0–65535), is checked offline. Raw C0/DEL and whitespace are rejected before parsing; percent-encoded controls are not decoded. Link accessibility is neither tested nor evidence of truth.
+- URL syntax, including explicit port syntax/range (0–65535), is checked offline. Raw C0/DEL, whitespace, backslashes and malformed percent triplets are rejected before parsing; percent-encoded controls and backslashes are not decoded. Link accessibility is neither tested nor evidence of truth.
 - No real-corpus false-positive or miss rate is available without independently labeled ground truth.
 
 License: MIT; see LICENSE.

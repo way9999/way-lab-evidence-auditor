@@ -94,6 +94,35 @@ URL_CONTROLS = {
 CASES.update(('url-control-' + name, None if name == 'encoded' else 'invalid_source_locator')
              for name in URL_CONTROLS)
 
+URL_SYNTAX = {
+    'backslash-host': ('https://example.invalid\\@other.invalid/a', False),
+    'backslash-path': ('https://example.invalid/a\\b', False),
+    'percent-bare': ('https://example.invalid/a%', False),
+    'percent-short': ('https://example.invalid/a%0', False),
+    'percent-nonhex': ('https://example.invalid/a%GG', False),
+    'percent-query': ('https://example.invalid/a?q=%0Z', False),
+    'percent-fragment': ('https://example.invalid/a#%Z0', False),
+    'encoded': ('https://example.invalid/a%5Cb%25?q=%00#%7f', True),
+}
+CASES.update(('url-syntax-' + name, None if valid else 'invalid_source_locator')
+             for name, (_, valid) in URL_SYNTAX.items())
+for slot in ('source', 'evidence', 'claim', 'capture', 'manifest', 'projection', 'metadata'):
+    for token in ('NaN', 'Infinity', '-Infinity'):
+        CASES[f'constant-{slot}-{token}'] = 'invalid_data_point' if slot == 'projection' else 'invalid_json'
+NUMBER_CASES = {
+    'rounded-integer': ('9007199254740992.0', '9007199254740993.0', False),
+    'rounded-fraction': ('1.00000000000000001', '1.00000000000000002', False),
+    'overflow': ('1e400', '2e400', False),
+    'exact-large': ('9007199254740993.0', '9007199254740993.0', True),
+    'exact-fraction': ('1.00000000000000001', '1.00000000000000001', True),
+    'equivalent-exponent': ('1e400', '10e399', True),
+    'integer-vs-decimal': ('17', '17.0', False),
+    'boolean-vs-integer': ('false', '0', False),
+}
+CASES.update(('number-' + name, None if valid else 'data_point_mismatch')
+             for name, (_, _, valid) in NUMBER_CASES.items())
+CASES['constant-string-control'] = None
+
 
 def build(root: Path, case: str):
     root.mkdir(parents=True, exist_ok=False)
@@ -132,6 +161,11 @@ def build(root: Path, case: str):
         capture = capture.replace(b'"encoding": "base64"', b'"encoding":"unsupported","encoding":"base64"')
         (root / raw).write_bytes(capture)
         source['sha256'] = hashlib.sha256(capture).hexdigest()
+    if case.startswith('constant-capture-'):
+        token = case.removeprefix('constant-capture-')
+        capture = b'{"extra":' + token.encode() + b',' + capture[1:]
+        (root / raw).write_bytes(capture)
+        source['sha256'] = hashlib.sha256(capture).hexdigest()
     if case.startswith(('text-', 'inline-', 'wrong-line-')):
         if case.startswith('text-'):
             evidence['quote'] = 'Prefix' + TEXT_SEPARATORS[case.removeprefix('text-')] + 'Independent quote.'
@@ -155,6 +189,8 @@ def build(root: Path, case: str):
         source['canonical_locator'] = 'https://' + endpoint + '/oracle'
     elif case.startswith('url-control-'):
         source['canonical_locator'] = URL_CONTROLS[case.removeprefix('url-control-')]
+    elif case.startswith('url-syntax-'):
+        source['canonical_locator'] = URL_SYNTAX[case.removeprefix('url-syntax-')][0]
     if case.startswith('evidence-type-'):
         value = {'array': [], 'object': {}, 'null': None, 'number': 1, 'boolean': True,
                  'blank': ' ', 'missing': None, 'unknown': 'unrecognized-kind'}[case.removeprefix('evidence-type-')]
@@ -182,12 +218,13 @@ def build(root: Path, case: str):
         evidence.update(evidence_id='quote' + separator + 'evidence', source_id=source['source_id'])
         claim.update(claim_id='claim' + separator + 'id', claim='Text' + separator + 'inside JSON',
                      evidence_ids=[evidence['evidence_id']], source_ids=[source['source_id']])
-    elif case.startswith(('metadata-', 'deep-quote-')) or case == 'duplicate-projection':
+    elif case.startswith(('metadata-', 'deep-quote-', 'number-', 'constant-projection-', 'constant-metadata-')) or case == 'duplicate-projection':
         local = 'raw/projects/oracle/metadata.json'
         metadata = dict(id=17, full_name='synthetic/oracle', archived=False, license={'spdx_id': 'MIT'})
         path = root / local
         path.write_text(json.dumps({'response': metadata}), encoding='utf-8')
-        registered = case in ('metadata-registered', 'metadata-hash-mismatch', 'duplicate-projection') or case.startswith('deep-quote-')
+        registered = (case in ('metadata-registered', 'metadata-hash-mismatch', 'duplicate-projection')
+                      or case.startswith(('deep-quote-', 'number-', 'constant-projection-', 'constant-metadata-')))
         if registered:
             sources.append(dict(source_id='metadata-source', canonical_locator='https://example.invalid/oracle',
                                 raw_file=local, sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
@@ -205,12 +242,21 @@ def build(root: Path, case: str):
             quotes[-1]['quote'] = nested
         if case == 'duplicate-projection':
             quotes[-1]['quote'] = quotes[-1]['quote'].replace('"id": 17', '"id":99,"id":17')
+        if case.startswith(('number-', 'constant-projection-', 'constant-metadata-')):
+            if case.startswith('number-'):
+                left, right, _ = NUMBER_CASES[case.removeprefix('number-')]
+            else:
+                right = case.split('-', 2)[2]
+                left = right if case.startswith('constant-metadata-') else '17'
+            path.write_text(json.dumps({'response': metadata}).replace('"id": 17', '"id": ' + left), encoding='utf-8')
+            sources[-1]['sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
+            quotes[-1]['quote'] = quotes[-1]['quote'].replace('"id": 17', '"id": ' + right)
         if case == 'metadata-cross-source':
             other = root / 'raw/projects/unrelated/metadata.json'
             other.parent.mkdir(parents=True)
             other.write_bytes(path.read_bytes())
             quotes[-1]['local_path'] = 'raw/projects/unrelated/metadata.json'
-    elif case not in ('pristine', 'nul-manifest-path', 'jsonl-crlf', 'json-nested-control') and case not in LINE_ENDINGS and not case.startswith(('multiline-', 'url-port-', 'url-control-', 'evidence-type-', 'text-', 'inline-', 'wrong-line-', 'deep-', 'duplicate-')):
+    elif case not in ('pristine', 'nul-manifest-path', 'jsonl-crlf', 'json-nested-control') and case not in LINE_ENDINGS and not case.startswith(('multiline-', 'url-port-', 'url-control-', 'url-syntax-', 'evidence-type-', 'text-', 'inline-', 'wrong-line-', 'deep-', 'duplicate-', 'constant-')):
         raise ValueError(case)
     for name, rows in (('sources', sources), ('evidence', quotes), ('claims', [claim])):
         newline = '\r\n' if case == 'jsonl-crlf' else '\n'
@@ -244,6 +290,19 @@ def build(root: Path, case: str):
     elif case == 'duplicate-manifest':
         (root / 'input_hashes.json').write_text(
             json.dumps({raw: '0' * 64})[:-1] + ',' + json.dumps(raw) + ':' + json.dumps(source['sha256']) + '}',
+            encoding='utf-8')
+    if case == 'constant-string-control':
+        path = root / 'claims.jsonl'
+        text = path.read_text(encoding='utf-8').rstrip()
+        path.write_text(text[:-1] + ',"extra":"NaN Infinity -Infinity"}\n', encoding='utf-8')
+    elif case.startswith(('constant-source-', 'constant-evidence-', 'constant-claim-')):
+        _, slot, token = case.split('-', 2)
+        path = root / ({'source': 'sources', 'evidence': 'evidence', 'claim': 'claims'}[slot] + '.jsonl')
+        text = path.read_text(encoding='utf-8').rstrip()
+        path.write_text(text[:-1] + ',"extra":' + token + '}\n', encoding='utf-8')
+    elif case.startswith('constant-manifest-'):
+        (root / 'input_hashes.json').write_text(
+            json.dumps({raw: source['sha256']})[:-1] + ',"extra":' + case.removeprefix('constant-manifest-') + '}',
             encoding='utf-8')
 
 
@@ -304,8 +363,8 @@ def run(output: Path) -> dict:
             outcome['cli_passed'] = code == (0 if expected is None or case in WARNING_CASES else 1) and matches(report, case, expected)
         except ValueError:
             outcome['cli_passed'] = False
-        if case in ('nul-manifest-path', 'duplicate-manifest') or case.startswith('deep-manifest-'):
-            manifest_expected = 'invalid_manifest' if case.startswith('deep-') or case == 'duplicate-manifest' else expected
+        if case in ('nul-manifest-path', 'duplicate-manifest') or case.startswith(('deep-manifest-', 'constant-manifest-')):
+            manifest_expected = expected if case == 'nul-manifest-path' else 'invalid_manifest'
             try:
                 report = verify_inputs(root, root / 'input_hashes.json')
                 outcome['manifest_api_passed'] = not report['ok'] and any(x['code'] == manifest_expected for x in report['issues'])
