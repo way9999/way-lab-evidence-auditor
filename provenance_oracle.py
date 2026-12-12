@@ -39,6 +39,14 @@ CAPTURE_SHAPES = {
     'duplicate-json': 'invalid_json',
     'array-content': 'invalid_capture',
 }
+BASE64_WRAPPING = {
+    'space': ' ', 'tab': '\t', 'lf': '\n', 'crlf': '\r\n',
+    'nel': '\u0085', 'nbsp': '\u00a0', 'ogham': '\u1680', 'em': '\u2003',
+    'ls': '\u2028', 'ps': '\u2029', 'nnbsp': '\u202f', 'ideographic': '\u3000',
+    'vt': '\v', 'ff': '\f',
+}
+CAPTURE_SHAPES.update({f'base64-{name}': None if name in ('space', 'tab', 'lf', 'crlf') else 'invalid_capture'
+                       for name in BASE64_WRAPPING})
 CAPTURE_RECIPES = {f'capture-{mode}-{shape}': code
                    for mode in ('derived', 'raw', 'alias', 'unused')
                    for shape, code in CAPTURE_SHAPES.items()}
@@ -159,6 +167,9 @@ def build(root: Path, recipe: str, token: str):
             response['encoding'] = ['base64']
         elif shape == 'array-content':
             response['content'] = [response['content']]
+        elif shape.startswith('base64-'):
+            text = response['content']
+            response['content'] = text[:4] + BASE64_WRAPPING[shape[7:]] + text[4:]
         files[raw] = encode({'response': response})
         if shape == 'truncated-json':
             files[raw] = b'{"response":'

@@ -206,7 +206,9 @@ class _Audit:
                 try:
                     if not isinstance(content, str):
                         raise ValueError('content')
-                    self.decoded_captures[raw] = base64.b64decode(''.join(content.split()), validate=True)
+                    # Only ASCII transport SP/HT/CR/LF may wrap the base64 alphabet.
+                    encoded = content.encode('ascii').translate(None, b' \t\r\n')
+                    self.decoded_captures[raw] = base64.b64decode(encoded, validate=True)
                 except (ValueError, binascii.Error):
                     self.issue('invalid_capture', location, 'Invalid base64 content')
         return self.decoded_captures[raw]

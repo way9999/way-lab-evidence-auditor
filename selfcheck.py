@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 import json
@@ -12,15 +13,9 @@ import tempfile
 import time
 
 if __package__:
-    from .adversarial import run as run_adversarial
-    from .byte_oracle import run as run_byte_oracle
-    from .provenance_oracle import run as run_provenance_oracle
     from .fixtures import CONTROLS, CORRUPTIONS, fixture, make_case, write_json
     from .project import audit, verify_inputs
 else:
-    from adversarial import run as run_adversarial
-    from byte_oracle import run as run_byte_oracle
-    from provenance_oracle import run as run_provenance_oracle
     from fixtures import CONTROLS, CORRUPTIONS, fixture, make_case, write_json
     from project import audit, verify_inputs
 
@@ -29,6 +24,17 @@ def snapshot(root: Path) -> dict:
     return {(Path(folder) / name).relative_to(root).as_posix():
             hashlib.sha256((Path(folder) / name).read_bytes()).hexdigest()
             for folder, _, names in os.walk(root) for name in names}
+
+
+def run_oracle(name: str, output: Path) -> dict:
+    """Independent processes own disjoint case directories; drain both pipes per worker."""
+    script = Path(__file__).with_name(name + '.py')
+    process = subprocess.run([sys.executable, '-S', '-B', str(script), '--output', str(output)],
+                             capture_output=True, timeout=40)
+    output.with_suffix('.log').write_bytes(process.stdout + process.stderr)
+    if process.returncode:
+        raise RuntimeError(f'{name} exited {process.returncode}; see {output.with_suffix(".log")}')
+    return json.loads((output / 'measurements.json').read_bytes())
 
 
 def run(output: Path) -> dict:
@@ -94,19 +100,22 @@ def run(output: Path) -> dict:
         except ValueError:
             passed = False
         outcomes.append(dict(case='cli-manifest-' + name, passed=passed, exit_code=result.returncode))
-    independent = run_adversarial(output / 'independent')
+    # These corpora share no mutable state. Parallel I/O avoids serial file-open latency.
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        independent_job = workers.submit(run_oracle, 'adversarial', output / 'independent')
+        byte_job = workers.submit(run_oracle, 'byte_oracle', output / 'byte-oracle')
+        provenance_job = workers.submit(run_oracle, 'provenance_oracle', output / 'provenance-oracle')
+        independent, byte_oracle, provenance = independent_job.result(), byte_job.result(), provenance_job.result()
     outcomes.extend(dict(check, case='independent-' + check['case']) for check in independent['checks'])
     false_positives.extend('independent-' + name for name in independent['false_positives'])
     missed.extend('independent-' + name for name in independent['missed_corruptions'])
     controls = len(CONTROLS) + independent['controls']
     corruptions = len(CORRUPTIONS) + independent['corruptions']
-    byte_oracle = run_byte_oracle(output / 'byte-oracle')
     outcomes.extend(dict(check, case='byte-oracle-' + check['case']) for check in byte_oracle['checks'])
     false_positives.extend('byte-oracle-' + name for name in byte_oracle['false_positives'])
     missed.extend('byte-oracle-' + name for name in byte_oracle['missed_corruptions'])
     controls += byte_oracle['controls']
     corruptions += byte_oracle['corruptions']
-    provenance = run_provenance_oracle(output / 'provenance-oracle')
     outcomes.extend(dict(check, case='provenance-oracle-' + check['case']) for check in provenance['checks'])
     false_positives.extend('provenance-oracle-' + name for name in provenance['false_positives'])
     missed.extend('provenance-oracle-' + name for name in provenance['missed_corruptions'])
