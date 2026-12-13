@@ -72,7 +72,7 @@ def _run(output: Path, partitions: dict, jobs: dict, start: float) -> dict:
     # Real CLI consumers: success JSON and failure JSON + exit status.
     cli = Path(__file__).with_name('project.py')
     for name, expected_exit in (('unchanged', 0), ('alter-quote', 1)):
-        result = subprocess.run([sys.executable, str(cli), 'audit', str(output / 'cases' / name)],
+        result = subprocess.run([sys.executable, '-S', '-B', str(cli), 'audit', str(output / 'cases' / name)],
                                 capture_output=True, text=True, timeout=5)
         (output / ('cli-' + name + '.log')).write_text(result.stdout + result.stderr, encoding='utf-8')
         try:
@@ -99,7 +99,7 @@ def _run(output: Path, partitions: dict, jobs: dict, start: float) -> dict:
     outcomes.append(dict(case='manifest-newline', passed=not altered['ok'] and any(x['code'] == 'hash_mismatch' for x in altered['issues'])))
     for name, corpus, trusted, expected_exit in (
             ('clean', root, manifest, 0), ('newline', changed, manifest_changed, 1)):
-        result = subprocess.run([sys.executable, str(cli), 'verify-inputs', str(corpus), str(trusted)],
+        result = subprocess.run([sys.executable, '-S', '-B', str(cli), 'verify-inputs', str(corpus), str(trusted)],
                                 capture_output=True, text=True, timeout=5)
         (output / ('cli-manifest-' + name + '.log')).write_text(result.stdout + result.stderr, encoding='utf-8')
         try:
