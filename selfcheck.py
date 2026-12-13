@@ -38,9 +38,17 @@ def run_oracle(name: str, output: Path, shard: int, count: int) -> dict:
 
 
 def run(output: Path) -> dict:
-    """Output must not exist: neither fixtures nor prior measurements are overwritten."""
+    """Output must not exist; start independent work before the base consumer checks."""
     output.mkdir(parents=True, exist_ok=False)
     start = time.perf_counter()
+    partitions = {'adversarial': 2, 'byte_oracle': 2, 'provenance_oracle': 8}
+    with ThreadPoolExecutor(max_workers=sum(partitions.values())) as workers:
+        jobs = {(name, shard): workers.submit(run_oracle, name, output / f'{name}-{shard}', shard, count)
+                for name, count in partitions.items() for shard in range(count)}
+        return _run(output, partitions, jobs, start)
+
+
+def _run(output: Path, partitions: dict, jobs: dict, start: float) -> dict:
     false_positives, missed, outcomes = [], [], []
     for name in (*CONTROLS, *CORRUPTIONS):
         root = output / 'cases' / name
@@ -102,15 +110,11 @@ def run(output: Path) -> dict:
         outcomes.append(dict(case='cli-manifest-' + name, passed=passed, exit_code=result.returncode))
     # Partition independent cases, not their assertions; each process owns its files.
     reports = {}
-    partitions = {'adversarial': 2, 'byte_oracle': 2, 'provenance_oracle': 4}
-    with ThreadPoolExecutor(max_workers=sum(partitions.values())) as workers:
-        jobs = {(name, shard): workers.submit(run_oracle, name, output / f'{name}-{shard}', shard, count)
-                for name, count in partitions.items() for shard in range(count)}
-        for name, count in partitions.items():
-            parts = [jobs[name, shard].result() for shard in range(count)]
-            reports[name] = {key: sum(part[key] for part in parts) for key in ('controls', 'corruptions')}
-            for key in ('checks', 'false_positives', 'missed_corruptions'):
-                reports[name][key] = [item for part in parts for item in part[key]]
+    for name, count in partitions.items():
+        parts = [jobs[name, shard].result() for shard in range(count)]
+        reports[name] = {key: sum(part[key] for part in parts) for key in ('controls', 'corruptions')}
+        for key in ('checks', 'false_positives', 'missed_corruptions'):
+            reports[name][key] = [item for part in parts for item in part[key]]
     independent, byte_oracle, provenance = (reports[name] for name in
                                            ('adversarial', 'byte_oracle', 'provenance_oracle'))
     outcomes.extend(dict(check, case='independent-' + check['case']) for check in independent['checks'])

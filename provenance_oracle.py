@@ -155,6 +155,15 @@ CONTAINER_RECIPES = {f'container-{order}-{field}-{state}': code
                                          *((state, 'invalid_claim_references') for state in CONTAINER_VALUES),
                                          ('mixed', 'missing_reference'), ('duplicate', 'duplicate_reference'))}
 
+# Held-out interactions: invalid/competing evidence nodes plus claim containers.
+CROSS_RECIPES = {f'cross-{order}-{field}-{node}-{container}':
+                 ('invalid_identifier' if node == 'invalid' else
+                  'duplicate_identifier' if node == 'conflict' else code)
+                 for order in ('forward', 'reverse') for field in ('evidence', 'source')
+                 for node in ('clean', 'invalid', 'conflict')
+                 for container, code in (('clean', None), ('missing', 'invalid_claim_references'),
+                                         ('mixed', 'missing_reference'), ('duplicate', 'duplicate_reference'))}
+
 
 def graph_obligations(root: Path):
     """Independent relational projection; compare diagnostic multiplicities per claim."""
@@ -388,6 +397,35 @@ def build(root: Path, recipe: str, token: str):
             repeated['quote'] = '' if kind == 'quote' else '{}'
         evidence_rows.insert(0 if order == 'first' else len(evidence_rows), repeated)
         claim['evidence_ids'] = [row['evidence_id'] for row in evidence_rows]
+    elif recipe in CROSS_RECIPES:
+        _, order, field, node, container = recipe.split('-')
+        second = dict(evidence, evidence_id='second', source_id='beta',
+                      local_path='derived/projects/beta/README.md')
+        evidence_rows.append(second)
+        claim_rows.append(dict(claim_id='anchor', evidence_ids=['second'], source_ids=['beta']))
+        if node == 'invalid':
+            evidence['evidence_id'] = None
+            evidence_rows.append(dict(evidence))
+        elif node == 'conflict':
+            evidence_rows.append(dict(second, evidence_id='excerpt'))
+        if order == 'reverse':
+            sources.reverse(); evidence_rows.reverse(); claim_rows.reverse()
+        # Select the first competing valid record without normalizing its identity.
+        if node == 'conflict':
+            claim['source_ids'] = [next(row['source_id'] for row in evidence_rows
+                                        if row['evidence_id'] == 'excerpt')]
+        key = field + '_ids'
+        if container == 'missing':
+            del claim[key]
+        elif container == 'mixed':
+            claim[key] = [claim[key][0], {'id': claim[key][0]}, claim[key][0]]
+        elif container == 'duplicate':
+            claim[key] *= 3
+        if order == 'reverse':
+            for row in claim_rows:
+                for key in ('evidence_ids', 'source_ids'):
+                    if isinstance(row.get(key), list):
+                        row[key].reverse()
     elif recipe in CONTAINER_RECIPES:
         _, order, field, state = recipe.split('-')
         evidence_rows.append(dict(evidence, evidence_id='second', source_id='beta',
@@ -569,10 +607,11 @@ def build(root: Path, recipe: str, token: str):
     files.update({'sources.jsonl': b''.join(map(encode, sources)),
                   'evidence.jsonl': b''.join(map(encode, evidence_rows)),
                   'claims.jsonl': b''.join(map(encode, claim_rows))})
+    # Create each parent once; repeated mkdir(parents=True) performs redundant I/O.
+    for parent in {Path(name).parent for name in files}:
+        (root / parent).mkdir(parents=True, exist_ok=True)
     for name, data in files.items():
-        path = root / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+        (root / name).write_bytes(data)
     # A baseline outside ROOT is authoritative only for this deliberately rewritten case.
     return {name: hashlib.sha256(data).hexdigest() for name, data in baseline.items()}
 
@@ -595,7 +634,7 @@ def run(output: Path, shard: tuple[int, int] = (0, 1)):
                    **SHARED_RECIPES, **MANIFEST_RECIPES, **SHARED_MANIFEST_RECIPES,
                    **REFERENCED_FILE_RECIPES, **REPEATED_RECIPES, **GRAPH_RECIPES,
                    **IDENTITY_RECIPES, **TABLE_RECIPES, **NODE_RECIPES,
-                   **CONTAINER_RECIPES} if group == 0 else RECIPES
+                   **CONTAINER_RECIPES, **CROSS_RECIPES} if group == 0 else RECIPES
         for recipe, expected in recipes.items():
             selected = index % shard[1] == shard[0]
             index += 1
@@ -682,7 +721,7 @@ def run(output: Path, shard: tuple[int, int] = (0, 1)):
                 passed = (passed and actual_issues == graph_obligations(root)
                           and report['counts']['verified_quotes'] == 2
                           and report['counts']['claims'] == 2 and report['counts']['evidence'] == 2)
-            if recipe in TABLE_RECIPES or recipe in NODE_RECIPES:
+            if recipe in TABLE_RECIPES or recipe in NODE_RECIPES or recipe in CROSS_RECIPES:
                 actual_issues = sorted((issue['code'], issue['location']) for issue in report['issues'])
                 rows = {table: [json.loads(line) for line in (root / (table + '.jsonl')).read_bytes().splitlines()]
                         for table in ('sources', 'evidence', 'claims')}
