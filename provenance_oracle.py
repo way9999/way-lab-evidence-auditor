@@ -98,6 +98,13 @@ SHARED_MANIFEST_RECIPES = {f'manifest-shared-{order}-{alias}-{mutation}': code
                            for mutation, code in (('clean', None), ('conflict', 'hash_mismatch'),
                                                   ('bothbad', 'hash_mismatch'), ('missing', 'missing_file'))}
 
+# Shared missing bytes must remain detected across source/evidence/manifest consumers.
+REFERENCED_FILE_RECIPES = {f'referenced-{order}-{spelling}-{state}': code
+                           for order in ('first', 'last')
+                           for spelling in ('plain', 'alias')
+                           for state, code in (('clean', None), ('raw', 'missing_file'),
+                                               ('local', 'missing_file'), ('both', 'missing_file'))}
+
 
 def encode(value):
     return json.dumps(value, ensure_ascii=True, separators=(',', ':')).encode() + b'\n'
@@ -124,6 +131,7 @@ def build(root: Path, recipe: str, token: str):
                     local_path='derived/projects/alpha/README.md', locator='README.md:L2',
                     line=2, quote='Shared exact excerpt.')
     claim = dict(claim_id='claim', evidence_ids=['excerpt'], source_ids=['alpha'])
+    evidence_rows = [evidence]
     baseline = dict(files)
     if recipe == 'path-alias':
         sources[0]['raw_file'] = './raw/projects/alpha/readme.json'
@@ -251,6 +259,25 @@ def build(root: Path, recipe: str, token: str):
             del evidence['line']
         elif recipe == 'metadata-bool-line':
             evidence['line'] = False
+    elif recipe in REFERENCED_FILE_RECIPES:
+        _, order, spelling, state = recipe.split('-')
+        raw, local = sources[0]['raw_file'], evidence['local_path']
+        raw_alias = './raw//projects/./alpha/readme.json' if spelling == 'alias' else raw
+        local_alias = './derived//projects/./alpha/README.md' if spelling == 'alias' else local
+        sources.insert(0 if order == 'first' else len(sources),
+                       dict(sources[0], source_id='shadow', raw_file=raw_alias))
+        evidence_rows.append(dict(evidence, evidence_id='shadow-excerpt', source_id='shadow',
+                                  local_path=local_alias))
+        claim.update(evidence_ids=['excerpt', 'shadow-excerpt'], source_ids=['alpha', 'shadow'])
+        entries = [(raw, hashlib.sha256(files[raw]).hexdigest()),
+                   (local, hashlib.sha256(files[local]).hexdigest()),
+                   ('raw/projects/beta/readme.json',
+                    hashlib.sha256(files['raw/projects/beta/readme.json']).hexdigest())]
+        files['input_hashes.json'] = encode(dict(entries if order == 'first' else reversed(entries)))
+        if state in ('raw', 'both'):
+            del files[raw]
+        if state in ('local', 'both'):
+            del files[local]
     elif recipe in SHARED_MANIFEST_RECIPES:
         _, _, order, alias, mutation = recipe.split('-')
         orphan = b'Shared manifest bytes\x00\xff\r\n' + token.encode()
@@ -303,7 +330,7 @@ def build(root: Path, recipe: str, token: str):
     elif recipe != 'pristine':
         raise ValueError(recipe)
     files.update({'sources.jsonl': b''.join(map(encode, sources)),
-                  'evidence.jsonl': encode(evidence), 'claims.jsonl': encode(claim)})
+                  'evidence.jsonl': b''.join(map(encode, evidence_rows)), 'claims.jsonl': encode(claim)})
     for name, data in files.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -327,7 +354,8 @@ def run(output: Path, shard: tuple[int, int] = (0, 1)):
     for group in range(3):
         token = ''.join(rng.choice('abcXYZ019') for _ in range(16))
         recipes = {**RECIPES, **CAPTURE_RECIPES, **WEB_RECIPES, **METADATA_RECIPES,
-                   **SHARED_RECIPES, **MANIFEST_RECIPES, **SHARED_MANIFEST_RECIPES} if group == 0 else RECIPES
+                   **SHARED_RECIPES, **MANIFEST_RECIPES, **SHARED_MANIFEST_RECIPES,
+                   **REFERENCED_FILE_RECIPES} if group == 0 else RECIPES
         for recipe, expected in recipes.items():
             selected = index % shard[1] == shard[0]
             index += 1
@@ -376,6 +404,28 @@ def run(output: Path, shard: tuple[int, int] = (0, 1)):
                           and explicit['ok'] == (expected is None)
                           and explicit['checked_files'] == (1 if mutation == 'missing' else 3 if shared else 2)
                           and verify_code == (0 if expected is None else 1)
+                          and json.loads(verify_stdout) == explicit)
+            if recipe in REFERENCED_FILE_RECIPES:
+                _, order, spelling, state = recipe.split('-')
+                raw, local = 'raw/projects/alpha/readme.json', 'derived/projects/alpha/README.md'
+                absent = ({raw} if state == 'raw' else {local} if state == 'local' else
+                          {raw, local} if state == 'both' else set())
+                detected = {path for path in absent if any(
+                    issue['code'] == 'missing_file' and issue['detail'] == 'Cannot read ' + path
+                    for issue in report['issues'])}
+                manifest = output / (name + '-trusted.json')
+                manifest.write_bytes((root / 'input_hashes.json').read_bytes())
+                explicit = verify_inputs(root, manifest)
+                verify_code, verify_stdout, verify_stderr = invoke_cli(
+                    Path(__file__).with_name('project.py'), 'verify-inputs', root, manifest)
+                (output / (name + '-verify.log')).write_text(verify_stdout + verify_stderr, encoding='utf-8')
+                explicit_paths = {issue['location'].removeprefix('input_hashes.json:')
+                                  for issue in explicit['issues'] if issue['code'] == 'missing_file'}
+                passed = (passed and detected == absent and explicit_paths == absent
+                          and explicit['ok'] == (state == 'clean')
+                          and explicit['checked_files'] == 3 - len(absent)
+                          and report['counts']['verified_quotes'] == (0 if local in absent else 2)
+                          and verify_code == (0 if state == 'clean' else 1)
                           and json.loads(verify_stdout) == explicit)
             baseline_detected = None
             if recipe == 'coordinated-rewrite':
