@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import random
+import sqlite3
 
 if __package__:
     from .adversarial import invoke_cli, snapshot
@@ -113,6 +114,43 @@ REPEATED_RECIPES = {f'repeated-{order}-{kind}-{spelling}-{state}': code
                                         ('altered', 'quote_mismatch' if kind == 'quote' else 'data_point_mismatch'),
                                         ('empty', 'invalid_quote' if kind == 'quote' else 'invalid_data_point'))}
 
+# Claim edges retain multiplicity even though their source projection is a set.
+GRAPH_RECIPES = {f'graph-{order}-{topology}-{state}': code
+                 for order in ('forward', 'reverse') for topology in ('manyone', 'multisource')
+                 for state, code in (('clean', None), ('duplicate-evidence', 'duplicate_reference'),
+                                     ('duplicate-source', 'duplicate_reference'),
+                                     ('omit', 'claim_source_mismatch'), ('extra', 'claim_source_mismatch'),
+                                     ('dangling', 'missing_reference'))}
+
+
+def graph_obligations(root: Path):
+    """Independent relational projection; compare diagnostic multiplicities per claim."""
+    rows = {name: [json.loads(line) for line in (root / (name + '.jsonl')).read_bytes().splitlines()]
+            for name in ('sources', 'evidence', 'claims')}
+    db = sqlite3.connect(':memory:')
+    issues = []
+    try:
+        db.executescript('CREATE TABLE s(id TEXT); CREATE TABLE e(id TEXT,source TEXT);'
+                         'CREATE TABLE r(id TEXT); CREATE TABLE d(id TEXT);')
+        db.executemany('INSERT INTO s VALUES(?)', [(r['source_id'],) for r in rows['sources']])
+        db.executemany('INSERT INTO e VALUES(?,?)', [(r['evidence_id'], r['source_id']) for r in rows['evidence']])
+        for line, claim in enumerate(rows['claims'], 1):
+            db.execute('DELETE FROM r'); db.execute('DELETE FROM d')
+            location = f'claims.jsonl:{line}'
+            for table, known, values in (('r', 'e', claim['evidence_ids']), ('d', 's', claim['source_ids'])):
+                db.executemany(f'INSERT INTO {table} VALUES(?)', [(v,) for v in values])
+                missing = db.execute(f'SELECT count(*) FROM {table} x LEFT JOIN {known} k ON x.id=k.id WHERE k.id IS NULL').fetchone()[0]
+                duplicate = db.execute(f'SELECT coalesce(sum(n-1),0) FROM (SELECT count(*) n FROM {table} GROUP BY id)').fetchone()[0]
+                issues.extend([('missing_reference', location)] * missing)
+                issues.extend([('duplicate_reference', location)] * duplicate)
+            difference = db.execute('SELECT source FROM r JOIN e ON r.id=e.id EXCEPT SELECT id FROM d').fetchall()
+            reverse = db.execute('SELECT id FROM d EXCEPT SELECT source FROM r JOIN e ON r.id=e.id').fetchall()
+            if difference or reverse:
+                issues.append(('claim_source_mismatch', location))
+    finally:
+        db.close()
+    return sorted(issues)
+
 
 def encode(value):
     return json.dumps(value, ensure_ascii=True, separators=(',', ':')).encode() + b'\n'
@@ -140,6 +178,7 @@ def build(root: Path, recipe: str, token: str):
                     line=2, quote='Shared exact excerpt.')
     claim = dict(claim_id='claim', evidence_ids=['excerpt'], source_ids=['alpha'])
     evidence_rows = [evidence]
+    claim_rows = [claim]
     baseline = dict(files)
     if recipe == 'path-alias':
         sources[0]['raw_file'] = './raw/projects/alpha/readme.json'
@@ -288,6 +327,30 @@ def build(root: Path, recipe: str, token: str):
             repeated['quote'] = '' if kind == 'quote' else '{}'
         evidence_rows.insert(0 if order == 'first' else len(evidence_rows), repeated)
         claim['evidence_ids'] = [row['evidence_id'] for row in evidence_rows]
+    elif recipe in GRAPH_RECIPES:
+        _, order, topology, state = recipe.split('-', 3)
+        sources.append(dict(sources[1], source_id='gamma'))
+        second = dict(evidence, evidence_id='second')
+        if topology == 'multisource':
+            second.update(source_id='beta', local_path='derived/projects/beta/README.md')
+        evidence_rows.append(second)
+        claim.update(evidence_ids=['excerpt', 'second'],
+                     source_ids=['alpha'] if topology == 'manyone' else ['alpha', 'beta'])
+        anchor = dict(claim_id='anchor', evidence_ids=['excerpt'], source_ids=['alpha'])
+        claim_rows = [anchor, claim]
+        if state == 'duplicate-evidence':
+            claim['evidence_ids'] += ['second', 'second']
+        elif state == 'duplicate-source':
+            claim['source_ids'] += ['alpha', 'alpha']
+        elif state == 'omit':
+            claim['source_ids'] = ['gamma'] if topology == 'manyone' else ['alpha']
+        elif state == 'extra':
+            claim['source_ids'].append('gamma')
+        elif state == 'dangling':
+            claim['evidence_ids'] = ['absent', 'absent']
+        if order == 'reverse':
+            sources.reverse(); evidence_rows.reverse(); claim_rows.reverse()
+            claim['evidence_ids'].reverse(); claim['source_ids'].reverse()
     elif recipe in REFERENCED_FILE_RECIPES:
         _, order, spelling, state = recipe.split('-')
         raw, local = sources[0]['raw_file'], evidence['local_path']
@@ -359,7 +422,8 @@ def build(root: Path, recipe: str, token: str):
     elif recipe != 'pristine':
         raise ValueError(recipe)
     files.update({'sources.jsonl': b''.join(map(encode, sources)),
-                  'evidence.jsonl': b''.join(map(encode, evidence_rows)), 'claims.jsonl': encode(claim)})
+                  'evidence.jsonl': b''.join(map(encode, evidence_rows)),
+                  'claims.jsonl': b''.join(map(encode, claim_rows))})
     for name, data in files.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -384,7 +448,7 @@ def run(output: Path, shard: tuple[int, int] = (0, 1)):
         token = ''.join(rng.choice('abcXYZ019') for _ in range(16))
         recipes = {**RECIPES, **CAPTURE_RECIPES, **WEB_RECIPES, **METADATA_RECIPES,
                    **SHARED_RECIPES, **MANIFEST_RECIPES, **SHARED_MANIFEST_RECIPES,
-                   **REFERENCED_FILE_RECIPES, **REPEATED_RECIPES} if group == 0 else RECIPES
+                   **REFERENCED_FILE_RECIPES, **REPEATED_RECIPES, **GRAPH_RECIPES} if group == 0 else RECIPES
         for recipe, expected in recipes.items():
             selected = index % shard[1] == shard[0]
             index += 1
@@ -466,6 +530,11 @@ def run(output: Path, shard: tuple[int, int] = (0, 1)):
                 passed = (passed and actual_issues == expected_issues
                           and report['counts'][verified] == (2 if state == 'clean' else 1)
                           and report['counts'][other] == 0 and report['counts']['evidence'] == 2)
+            if recipe in GRAPH_RECIPES:
+                actual_issues = sorted((issue['code'], issue['location']) for issue in report['issues'])
+                passed = (passed and actual_issues == graph_obligations(root)
+                          and report['counts']['verified_quotes'] == 2
+                          and report['counts']['claims'] == 2 and report['counts']['evidence'] == 2)
             baseline_detected = None
             if recipe == 'coordinated-rewrite':
                 manifest = output / (name + '-trusted.json')
