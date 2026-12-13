@@ -91,6 +91,13 @@ MANIFEST_RECIPES = {f'manifest-{order}-{alias}-{mutation}': code
                     for mutation, code in (('clean', None), ('changed', 'hash_mismatch'),
                                            ('missing', 'missing_file'))}
 
+# Aliases share bytes, not digest obligations or diagnostic locations.
+SHARED_MANIFEST_RECIPES = {f'manifest-shared-{order}-{alias}-{mutation}': code
+                           for order in ('first', 'last')
+                           for alias in ('dot', 'double', 'inner')
+                           for mutation, code in (('clean', None), ('conflict', 'hash_mismatch'),
+                                                  ('bothbad', 'hash_mismatch'), ('missing', 'missing_file'))}
+
 
 def encode(value):
     return json.dumps(value, ensure_ascii=True, separators=(',', ':')).encode() + b'\n'
@@ -244,6 +251,19 @@ def build(root: Path, recipe: str, token: str):
             del evidence['line']
         elif recipe == 'metadata-bool-line':
             evidence['line'] = False
+    elif recipe in SHARED_MANIFEST_RECIPES:
+        _, _, order, alias, mutation = recipe.split('-')
+        orphan = b'Shared manifest bytes\x00\xff\r\n' + token.encode()
+        expected = hashlib.sha256(orphan).hexdigest()
+        wrong = hashlib.sha256(orphan + b'changed').hexdigest()
+        entries = [('auxiliary/orphan.bin', wrong if mutation == 'bothbad' else expected),
+                   (MANIFEST_PATHS[alias], wrong if mutation in ('conflict', 'bothbad') else expected)]
+        if order == 'last':
+            entries.reverse()
+        entries.append((sources[0]['raw_file'], sources[0]['sha256']))
+        files['input_hashes.json'] = encode(dict(entries))
+        if mutation != 'missing':
+            files['auxiliary/orphan.bin'] = orphan
     elif recipe in MANIFEST_RECIPES:
         _, order, alias, mutation = recipe.split('-')
         orphan = b'Unreferenced synthetic bytes\x00\xff\r\n' + token.encode()
@@ -307,7 +327,7 @@ def run(output: Path, shard: tuple[int, int] = (0, 1)):
     for group in range(3):
         token = ''.join(rng.choice('abcXYZ019') for _ in range(16))
         recipes = {**RECIPES, **CAPTURE_RECIPES, **WEB_RECIPES, **METADATA_RECIPES,
-                   **SHARED_RECIPES, **MANIFEST_RECIPES} if group == 0 else RECIPES
+                   **SHARED_RECIPES, **MANIFEST_RECIPES, **SHARED_MANIFEST_RECIPES} if group == 0 else RECIPES
         for recipe, expected in recipes.items():
             selected = index % shard[1] == shard[0]
             index += 1
@@ -331,21 +351,30 @@ def run(output: Path, shard: tuple[int, int] = (0, 1)):
                     code=expected, location='sources.jsonl:' + ('1' if recipe.startswith('shared-first-') else '3'))]
                 actual_issues = [dict(code=issue['code'], location=issue['location']) for issue in report['issues']]
                 passed = passed and actual_issues == expected_issues
-            if recipe in MANIFEST_RECIPES:
-                _, _, alias, mutation = recipe.split('-')
+            if recipe in MANIFEST_RECIPES or recipe in SHARED_MANIFEST_RECIPES:
+                shared = recipe in SHARED_MANIFEST_RECIPES
+                if shared:
+                    _, _, order, alias, mutation = recipe.split('-')
+                    paths = ['auxiliary/orphan.bin', MANIFEST_PATHS[alias]]
+                    if order == 'last':
+                        paths.reverse()
+                    failing = (paths if mutation in ('bothbad', 'missing') else
+                               [MANIFEST_PATHS[alias]] if mutation == 'conflict' else [])
+                else:
+                    _, _, alias, mutation = recipe.split('-')
+                    failing = [] if expected is None else [MANIFEST_PATHS[alias]]
                 manifest = output / (name + '-trusted.json')
                 manifest.write_bytes((root / 'input_hashes.json').read_bytes())
                 explicit = verify_inputs(root, manifest)
                 verify_code, verify_stdout, verify_stderr = invoke_cli(
                     Path(__file__).with_name('project.py'), 'verify-inputs', root, manifest)
                 (output / (name + '-verify.log')).write_text(verify_stdout + verify_stderr, encoding='utf-8')
-                expected_issues = [] if expected is None else [dict(
-                    code=expected, location='input_hashes.json:' + MANIFEST_PATHS[alias])]
+                expected_issues = [dict(code=expected, location='input_hashes.json:' + path) for path in failing]
                 actual_issues = [dict(code=issue['code'], location=issue['location']) for issue in report['issues']]
                 explicit_issues = [dict(code=issue['code'], location=issue['location']) for issue in explicit['issues']]
                 passed = (passed and actual_issues == explicit_issues == expected_issues
                           and explicit['ok'] == (expected is None)
-                          and explicit['checked_files'] == (1 if mutation == 'missing' else 2)
+                          and explicit['checked_files'] == (1 if mutation == 'missing' else 3 if shared else 2)
                           and verify_code == (0 if expected is None else 1)
                           and json.loads(verify_stdout) == explicit)
             baseline_detected = None
