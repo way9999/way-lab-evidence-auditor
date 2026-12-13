@@ -79,11 +79,13 @@ def matches(report, valid):
             and (valid or report['issue_counts'].get('quote_mismatch') == 1))
 
 
-def run(output: Path) -> dict:
+def run(output: Path, shard: tuple[int, int] = (0, 1)) -> dict:
     output.mkdir(parents=True, exist_ok=False)
     outcomes, false_positives, missed = [], [], []
     cli = Path(__file__).with_name('project.py')
-    for case in cases():
+    for index, case in enumerate(cases()):
+        if index % shard[1] != shard[0]:
+            continue
         root = output / 'cases' / case['name']
         build(root, case)
         before = snapshot(root)
@@ -112,6 +114,10 @@ if __name__ == '__main__':
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
-    result = run(parser.parse_args().output)
+    parser.add_argument('--shard', type=int, nargs=2, default=(0, 1), metavar=('INDEX', 'COUNT'))
+    args = parser.parse_args()
+    if not 0 <= args.shard[0] < args.shard[1]:
+        parser.error('require 0 <= shard index < count')
+    result = run(args.output, tuple(args.shard))
     print(json.dumps({key: value for key, value in result.items() if key != 'checks'}, indent=2))
     raise SystemExit(0 if result['ok'] else 1)

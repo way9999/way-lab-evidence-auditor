@@ -26,11 +26,11 @@ def snapshot(root: Path) -> dict:
             for folder, _, names in os.walk(root) for name in names}
 
 
-def run_oracle(name: str, output: Path) -> dict:
-    """Independent processes own disjoint case directories; drain both pipes per worker."""
+def run_oracle(name: str, output: Path, shard: int) -> dict:
+    """Two disjoint shards per oracle retain every case and independent process state."""
     script = Path(__file__).with_name(name + '.py')
-    process = subprocess.run([sys.executable, '-S', '-B', str(script), '--output', str(output)],
-                             capture_output=True, timeout=40)
+    process = subprocess.run([sys.executable, '-S', '-B', str(script), '--output', str(output),
+                              '--shard', str(shard), '2'], capture_output=True, timeout=40)
     output.with_suffix('.log').write_bytes(process.stdout + process.stderr)
     if process.returncode:
         raise RuntimeError(f'{name} exited {process.returncode}; see {output.with_suffix(".log")}')
@@ -100,12 +100,18 @@ def run(output: Path) -> dict:
         except ValueError:
             passed = False
         outcomes.append(dict(case='cli-manifest-' + name, passed=passed, exit_code=result.returncode))
-    # These corpora share no mutable state. Parallel I/O avoids serial file-open latency.
-    with ThreadPoolExecutor(max_workers=3) as workers:
-        independent_job = workers.submit(run_oracle, 'adversarial', output / 'independent')
-        byte_job = workers.submit(run_oracle, 'byte_oracle', output / 'byte-oracle')
-        provenance_job = workers.submit(run_oracle, 'provenance_oracle', output / 'provenance-oracle')
-        independent, byte_oracle, provenance = independent_job.result(), byte_job.result(), provenance_job.result()
+    # Partition independent cases, not their assertions; each process owns its files.
+    reports = {}
+    with ThreadPoolExecutor(max_workers=6) as workers:
+        jobs = {(name, shard): workers.submit(run_oracle, name, output / f'{name}-{shard}', shard)
+                for name in ('adversarial', 'byte_oracle', 'provenance_oracle') for shard in range(2)}
+        for name in ('adversarial', 'byte_oracle', 'provenance_oracle'):
+            parts = [jobs[name, shard].result() for shard in range(2)]
+            reports[name] = {key: sum(part[key] for part in parts) for key in ('controls', 'corruptions')}
+            for key in ('checks', 'false_positives', 'missed_corruptions'):
+                reports[name][key] = [item for part in parts for item in part[key]]
+    independent, byte_oracle, provenance = (reports[name] for name in
+                                           ('adversarial', 'byte_oracle', 'provenance_oracle'))
     outcomes.extend(dict(check, case='independent-' + check['case']) for check in independent['checks'])
     false_positives.extend('independent-' + name for name in independent['false_positives'])
     missed.extend('independent-' + name for name in independent['missed_corruptions'])

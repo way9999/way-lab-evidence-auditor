@@ -73,6 +73,24 @@ METADATA_RECIPES.update({f'metadata-projection-license-{shape}': None
                          for shape in ('absent', 'null', 'empty', 'spdx-null')})
 METADATA_RECIPES['metadata-projection-readme'] = 'invalid_data_point'
 
+# Source identity must survive shared bytes, safe aliases and source-table ordering.
+SHARED_RECIPES = {f'shared-{order}-{path}-{mode}-{integrity}': code
+                  for order in ('first', 'last')
+                  for path in ('plain', 'alias')
+                  for mode in ('derived', 'raw', 'unused')
+                  for integrity, code in (('valid', None), ('sha256', 'hash_mismatch'),
+                                          ('blob', 'blob_hash_mismatch'))}
+
+# A trusted manifest covers files even when no source/evidence/claim references them.
+MANIFEST_PATHS = {
+    'plain': 'auxiliary/orphan.bin', 'dot': './auxiliary/orphan.bin',
+    'double': 'auxiliary//orphan.bin', 'inner': 'auxiliary/./orphan.bin',
+}
+MANIFEST_RECIPES = {f'manifest-{order}-{alias}-{mutation}': code
+                    for order in ('first', 'last') for alias in MANIFEST_PATHS
+                    for mutation, code in (('clean', None), ('changed', 'hash_mismatch'),
+                                           ('missing', 'missing_file'))}
+
 
 def encode(value):
     return json.dumps(value, ensure_ascii=True, separators=(',', ':')).encode() + b'\n'
@@ -153,6 +171,23 @@ def build(root: Path, recipe: str, token: str):
                 files['derived/web/beta.txt'] = files[local]
             elif shape == 'label':
                 evidence['locator'] = 'unrelated text:L1'
+    elif recipe in SHARED_RECIPES:
+        _, order, path, mode, integrity = recipe.split('-')
+        shadow = dict(sources[0], source_id='shadow')
+        if path == 'alias':
+            shadow['raw_file'] = './raw//projects/./alpha/readme.json'
+        if integrity == 'sha256':
+            shadow['sha256'] = '0' * 64
+        elif integrity == 'blob':
+            shadow['git_blob_sha'] = '0' * 40
+        sources.insert(0 if order == 'first' else len(sources), shadow)
+        if mode == 'raw':
+            evidence.update(source_id='shadow', local_path=shadow['raw_file'],
+                            locator='readme.json:L1', line=1, quote='base64')
+            claim['source_ids'] = ['shadow']
+        elif mode == 'unused':
+            evidence.update(source_id='beta', local_path='derived/projects/beta/README.md')
+            claim['source_ids'] = ['beta']
     elif recipe.startswith('blob-'):
         if recipe.startswith('blob-unused-'):
             # Alpha remains registered, but no evidence or claim references it.
@@ -209,6 +244,15 @@ def build(root: Path, recipe: str, token: str):
             del evidence['line']
         elif recipe == 'metadata-bool-line':
             evidence['line'] = False
+    elif recipe in MANIFEST_RECIPES:
+        _, order, alias, mutation = recipe.split('-')
+        orphan = b'Unreferenced synthetic bytes\x00\xff\r\n' + token.encode()
+        path = 'auxiliary/orphan.bin'
+        entries = [(MANIFEST_PATHS[alias], hashlib.sha256(orphan).hexdigest()),
+                   (sources[0]['raw_file'], sources[0]['sha256'])]
+        files['input_hashes.json'] = encode(dict(entries if order == 'first' else reversed(entries)))
+        if mutation != 'missing':
+            files[path] = orphan if mutation == 'clean' else orphan.replace(b'synthetic', b'SYNTHETIC')
     elif recipe.startswith('capture-'):
         _, mode, shape = recipe.split('-', 2)
         raw = sources[0]['raw_file']
@@ -255,14 +299,20 @@ def matches(report, expected, warning):
             and (expected is None or report['issue_counts'].get(expected, 0) > 0))
 
 
-def run(output: Path):
+def run(output: Path, shard: tuple[int, int] = (0, 1)):
     output.mkdir(parents=True, exist_ok=False)
     rng = random.Random(SEED)
     outcomes, false_positives, missed = [], [], []
+    index = 0
     for group in range(3):
         token = ''.join(rng.choice('abcXYZ019') for _ in range(16))
-        recipes = {**RECIPES, **CAPTURE_RECIPES, **WEB_RECIPES, **METADATA_RECIPES} if group == 0 else RECIPES
+        recipes = {**RECIPES, **CAPTURE_RECIPES, **WEB_RECIPES, **METADATA_RECIPES,
+                   **SHARED_RECIPES, **MANIFEST_RECIPES} if group == 0 else RECIPES
         for recipe, expected in recipes.items():
+            selected = index % shard[1] == shard[0]
+            index += 1
+            if not selected:
+                continue
             name = f'{group:02}-{recipe}'
             root = output / 'cases' / name
             trusted = build(root, recipe, token)
@@ -275,6 +325,29 @@ def run(output: Path):
                       and code == (0 if expected is None or warning else 1))
             if recipe in METADATA_RECIPES:
                 passed = passed and report['counts']['verified_data_points'] == (1 if expected is None else 0)
+            if recipe in SHARED_RECIPES:
+                # Exactly one bad source: never leak its hash to an alias or suppress it.
+                expected_issues = [] if expected is None else [dict(
+                    code=expected, location='sources.jsonl:' + ('1' if recipe.startswith('shared-first-') else '3'))]
+                actual_issues = [dict(code=issue['code'], location=issue['location']) for issue in report['issues']]
+                passed = passed and actual_issues == expected_issues
+            if recipe in MANIFEST_RECIPES:
+                _, _, alias, mutation = recipe.split('-')
+                manifest = output / (name + '-trusted.json')
+                manifest.write_bytes((root / 'input_hashes.json').read_bytes())
+                explicit = verify_inputs(root, manifest)
+                verify_code, verify_stdout, verify_stderr = invoke_cli(
+                    Path(__file__).with_name('project.py'), 'verify-inputs', root, manifest)
+                (output / (name + '-verify.log')).write_text(verify_stdout + verify_stderr, encoding='utf-8')
+                expected_issues = [] if expected is None else [dict(
+                    code=expected, location='input_hashes.json:' + MANIFEST_PATHS[alias])]
+                actual_issues = [dict(code=issue['code'], location=issue['location']) for issue in report['issues']]
+                explicit_issues = [dict(code=issue['code'], location=issue['location']) for issue in explicit['issues']]
+                passed = (passed and actual_issues == explicit_issues == expected_issues
+                          and explicit['ok'] == (expected is None)
+                          and explicit['checked_files'] == (1 if mutation == 'missing' else 2)
+                          and verify_code == (0 if expected is None else 1)
+                          and json.loads(verify_stdout) == explicit)
             baseline_detected = None
             if recipe == 'coordinated-rewrite':
                 manifest = output / (name + '-trusted.json')
@@ -310,6 +383,10 @@ if __name__ == '__main__':
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
-    result = run(parser.parse_args().output)
+    parser.add_argument('--shard', type=int, nargs=2, default=(0, 1), metavar=('INDEX', 'COUNT'))
+    args = parser.parse_args()
+    if not 0 <= args.shard[0] < args.shard[1]:
+        parser.error('require 0 <= shard index < count')
+    result = run(args.output, tuple(args.shard))
     print(json.dumps(result, indent=2))
     raise SystemExit(0 if result['ok'] else 1)

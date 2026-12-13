@@ -402,11 +402,13 @@ def invoke_cli(cli: Path, *arguments: str):
     return code, stdout.getvalue(), stderr.getvalue()
 
 
-def run(output: Path) -> dict:
+def run(output: Path, shard: tuple[int, int] = (0, 1)) -> dict:
     output.mkdir(parents=True, exist_ok=False)
     outcomes, false_positives, missed = [], [], []
     cli = Path(__file__).with_name('project.py')
-    for case, expected in CASES.items():
+    selected = {case: expected for index, (case, expected) in enumerate(CASES.items())
+                if index % shard[1] == shard[0]}
+    for case, expected in selected.items():
         root = output / case
         build(root, case)
         before = snapshot(root)
@@ -448,8 +450,8 @@ def run(output: Path) -> dict:
             (false_positives if expected is None else missed).append(case)
         outcomes.append(outcome)
     result = dict(scope='independent synthetic hostile-input oracle; not real-corpus accuracy',
-                  ok=all(x['passed'] for x in outcomes), controls=sum(code is None for code in CASES.values()),
-                  corruptions=sum(code is not None for code in CASES.values()),
+                  ok=all(x['passed'] for x in outcomes), controls=sum(code is None for code in selected.values()),
+                  corruptions=sum(code is not None for code in selected.values()),
                   false_positives=false_positives, missed_corruptions=missed, checks=outcomes)
     (output / 'measurements.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
     return result
@@ -459,6 +461,10 @@ if __name__ == '__main__':
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', required=True, type=Path)
-    result = run(parser.parse_args().output)
+    parser.add_argument('--shard', type=int, nargs=2, default=(0, 1), metavar=('INDEX', 'COUNT'))
+    args = parser.parse_args()
+    if not 0 <= args.shard[0] < args.shard[1]:
+        parser.error('require 0 <= shard index < count')
+    result = run(args.output, tuple(args.shard))
     print(json.dumps(result, indent=2))
     raise SystemExit(0 if result['ok'] else 1)

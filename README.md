@@ -6,7 +6,7 @@ Offline, standard-library-only source/evidence/claim integrity audit. No HTTP re
 
 Working offline implementation; the private copied snapshot and synthetic mutation checks have executed successfully as checks, not as truth certification. The snapshot audit itself reports structural errors, as detailed below. The bundle requires only Python's standard library and the files in this directory; no private captures are distributed.
 
-The latest repair rejects absent repository projection fields rather than silently defaulting them to null. Explicit null values remain data; the existing optional-license null projection is unchanged. All consumer regressions are retained. The preceding execution passed 488/488 synthetic checks in both workspace and isolated release, with false positives 0/120 and missed corruptions 0/362; these are historical scoped results, not real-corpus accuracy or demand. Run `python selfcheck.py` for current measurements. This eight-file MIT bundle needs no private captures, sibling paths, network, installation or publishing; HTML extraction remains unverified and no truth certification is made.
+The supervisor's historical isolated-default-selfcheck timeout is addressed by two disjoint interleaved shards per independent oracle, using six processes with separate directories; the 45-second deadline is unchanged. All 543 preceding consumer checks remain. The current corpus adds 24 trusted-manifest cases for unreferenced files (eight controls, sixteen corruptions), for 567 total checks: 151 controls, 410 corruptions and six CLI/manifest checks. Every case retains API/script-entry and immutable-input assertions, plus four real CLI subprocess checks. Audit behavior is unchanged. Single-run timings do not guarantee future deadlines or establish demand; run `python selfcheck.py` for current measurements.
 
 Measured private scope: one copied research snapshot, 59 sources, 152 evidence records, 68 claims and 165 files read. The initial run verified 107 direct quotes and 43 metadata projections in 0.721 seconds. All 165 trusted input hashes matched before and after audit. Findings: 1 metadata projection mismatch, 3 repeated evidence references, 7 unverified-provenance warnings and 1 unsupported-computation warning. The mismatch involved the display string `Unknown` versus a missing license object projected as null; this tool intentionally performs exact projection, not display normalization. Audit `ok` was false. No independently labeled real-corpus false-positive or miss rate is available.
 
@@ -158,6 +158,12 @@ Independent replay of an 81-case corpus (30 controls, 51 corruptions, seed 36132
 
 The metadata response must contain all three fields before exact comparison. Explicit null values remain valid when exactly quoted; absent fields yield `invalid_data_point` and do not increment `verified_data_points`. Only the optional license projection retains its documented null default. The synthetic capture oracle adds 19 cases: all seven nonempty missing-field subsets paired with explicit-null controls, four license-default controls, and README-as-metadata. Every case checks API, script-entry JSON/exit, verified-data-point counts and immutable inputs. All prior regressions and four real CLI subprocess checks remain. Run the commands below for current results; synthetic checks do not establish real accuracy, identity, truth or demand.
 
+## Unreferenced manifest obligations
+
+The latest independently supplied synthetic oracles passed unchanged against the current implementation: 134/134 (41 controls, 93 corruptions, seed 40132026) and 144/144 (45 controls, 99 corruptions, seed 52132026), including seventeen real CLI calls, with no false positives, misses or crashes. These overlapping corpora are not pooled or treated as real accuracy.
+
+The capture oracle adds 24 cases crossing four safe path spellings, both manifest entry orders and clean/changed/missing unreferenced binary files. Both local-manifest `audit` and explicit trusted-manifest `verify-inputs` must enforce every entry, independently of source/evidence/claim references. Each case checks exact diagnostic locations, API/script-entry JSON and exit status, explicit checked-file counts and immutable inputs. Existing checks remain; no audit implementation behavior changes. Replay with `python provenance_oracle.py --output manifest-check`; output must not exist. Coordinated changes to an unsigned manifest and its files still do not prove authenticity, truth or demand.
+
 ## Isolated quick start
 
 Python 3.10+; no dependencies. Copy this directory's contents into an otherwise empty directory. All commands below work without private data or sibling paths:
@@ -174,6 +180,8 @@ python provenance_oracle.py --output provenance-results
 ```
 
 `example` and `check-results` must not exist beforehand. `fixtures.py` is the small synthetic provenance fixture generator distributed with the release. Default selfcheck uses and removes a temporary directory. `--output` retains each separate case and its complete report, CLI logs, manifest checks, and `measurements.json`.
+
+The three standalone oracle commands default to all cases. Optional `--shard INDEX COUNT` selects indices modulo COUNT, with `0 <= INDEX < COUNT`; selfcheck runs both indices for COUNT=2 and combines their results. Each shard generates independent fixture directories; no inputs or assertions are shared or skipped. This reduces the critical serial file-I/O path rather than reusing audits across cases. A one-case local profile measured 0.125 seconds, including 0.061 seconds for the two immutable-input hash snapshots; it is a micro-profile, not a performance guarantee.
 
 For your own local corpus:
 
