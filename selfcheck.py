@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -142,13 +144,29 @@ def _run(output: Path, partitions: dict, jobs: dict, start: float) -> dict:
     return result
 
 
+@contextmanager
+def temporary_results():
+    """Clean independent fixture trees with bounded filesystem concurrency."""
+    with tempfile.TemporaryDirectory(prefix='evidence-audit-check-') as directory:
+        output = Path(directory) / 'results'
+        try:
+            yield output
+        finally:
+            if output.exists():
+                children = list(output.iterdir())
+                with ThreadPoolExecutor(max_workers=4) as workers:
+                    futures = [workers.submit(shutil.rmtree, child) for child in children if child.is_dir()]
+                    for future in futures:
+                        future.result()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, help='New directory for independently stored cases and reports')
     args = parser.parse_args(argv)
     if args.output is None:
-        with tempfile.TemporaryDirectory(prefix='evidence-audit-check-') as directory:
-            report = run(Path(directory) / 'results')
+        with temporary_results() as output:
+            report = run(output)
     else:
         report = run(args.output)
     print(json.dumps(report, indent=2))

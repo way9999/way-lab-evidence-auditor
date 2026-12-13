@@ -433,12 +433,22 @@ def audit(root: Path) -> dict:
             if actual != set(declared):
                 work.issue('claim_source_mismatch', location, 'Declared sources differ from referenced evidence sources')
     # Only an explicitly local manifest is read. Never search parents or sibling directories.
-    if (work.root / 'input_hashes.json').is_file():
-        manifest = work.obj('input_hashes.json', 'input_hashes.json')
-        if not isinstance(manifest, dict) or not manifest:
-            work.issue('invalid_manifest', 'input_hashes.json', 'Expected a nonempty hash mapping')
+    manifest_path = work.root / 'input_hashes.json'
+    try:
+        manifest_path.lstat()
+    except FileNotFoundError:
+        pass  # The local manifest is optional; only genuine absence is ignored.
+    except OSError:
+        work.issue('invalid_manifest', 'input_hashes.json', 'Cannot inspect the local manifest')
+    else:
+        if not manifest_path.is_file():
+            work.issue('invalid_manifest', 'input_hashes.json', 'Expected a readable manifest file')
         else:
-            work.hashes(manifest, 'input_hashes.json')
+            manifest = work.obj('input_hashes.json', 'input_hashes.json')
+            if not isinstance(manifest, dict) or not manifest:
+                work.issue('invalid_manifest', 'input_hashes.json', 'Expected a nonempty hash mapping')
+            else:
+                work.hashes(manifest, 'input_hashes.json')
     errors = sum(x['severity'] == 'error' for x in work.issues)
     warnings = len(work.issues) - errors
     return dict(schema_version=1, ok=errors == 0, complete=errors == 0 and warnings == 0,

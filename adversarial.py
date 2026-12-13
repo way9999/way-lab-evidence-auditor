@@ -172,6 +172,10 @@ ALIASES = {'dot': './raw/projects/oracle/metadata.json',
            'interior-dot': 'raw/projects/./oracle/metadata.json',
            'double-slash': 'raw//projects/oracle/metadata.json'}
 CASES.update(('metadata-alias-' + name, None) for name in ALIASES)
+LOCAL_MANIFESTS = {'local-manifest-valid': None, 'local-manifest-empty-file': 'invalid_json',
+                   'local-manifest-directory': 'invalid_manifest',
+                   'local-manifest-nonempty-directory': 'invalid_manifest'}
+CASES.update(LOCAL_MANIFESTS)
 
 
 def build(root: Path, case: str):
@@ -308,12 +312,20 @@ def build(root: Path, case: str):
             other.parent.mkdir(parents=True)
             other.write_bytes(path.read_bytes())
             quotes[-1]['local_path'] = 'raw/projects/unrelated/metadata.json'
-    elif case not in ('pristine', 'nul-manifest-path', 'jsonl-crlf', 'json-nested-control') and case not in LINE_ENDINGS and not case.startswith(('multiline-', 'url-port-', 'url-control-', 'url-syntax-', 'evidence-type-', 'text-', 'inline-', 'wrong-line-', 'deep-', 'duplicate-', 'constant-', 'framing-')):
+    elif case not in ('pristine', 'nul-manifest-path', 'jsonl-crlf', 'json-nested-control') and case not in LINE_ENDINGS and case not in LOCAL_MANIFESTS and not case.startswith(('multiline-', 'url-port-', 'url-control-', 'url-syntax-', 'evidence-type-', 'text-', 'inline-', 'wrong-line-', 'deep-', 'duplicate-', 'constant-', 'framing-')):
         raise ValueError(case)
     for name, rows in (('sources', sources), ('evidence', quotes), ('claims', [claim])):
         newline = '\r\n' if case == 'jsonl-crlf' else '\n'
         (root / (name + '.jsonl')).write_bytes(''.join(
             json.dumps(row, ensure_ascii=not case.startswith('json-unicode-')) + newline for row in rows).encode('utf-8'))
+    if case in LOCAL_MANIFESTS:
+        manifest = root / 'input_hashes.json'
+        if case.endswith('directory'):
+            manifest.mkdir()
+            if case == 'local-manifest-nonempty-directory':
+                (manifest / 'entry.json').write_bytes(b'{}')
+        else:
+            manifest.write_bytes(json.dumps({raw: source['sha256']}).encode() if case == 'local-manifest-valid' else b'')
     if case.startswith('framing-'):
         _, table, name = case.split('-', 2)
         with (root / (table + '.jsonl')).open('ab') as stream:
@@ -429,22 +441,26 @@ def run(output: Path, shard: tuple[int, int] = (0, 1)) -> dict:
             outcome['cli_passed'] = code == (0 if expected is None or case in WARNING_CASES else 1) and matches(report, case, expected)
         except ValueError:
             outcome['cli_passed'] = False
-        if case in ('nul-manifest-path', 'duplicate-manifest') or case.startswith(('deep-manifest-', 'constant-manifest-')):
+        if case in ('nul-manifest-path', 'duplicate-manifest') or case in LOCAL_MANIFESTS or case.startswith(('deep-manifest-', 'constant-manifest-')):
             manifest_expected = expected if case == 'nul-manifest-path' else 'invalid_manifest'
             try:
                 report = verify_inputs(root, root / 'input_hashes.json')
-                outcome['manifest_api_passed'] = not report['ok'] and any(x['code'] == manifest_expected for x in report['issues'])
+                outcome['manifest_api_passed'] = (report['ok'] if expected is None else
+                    not report['ok'] and any(x['code'] == manifest_expected for x in report['issues']))
             except Exception as error:
                 outcome.update(manifest_api_passed=False, manifest_exception=type(error).__name__)
             code, stdout, stderr = invoke_cli(cli, 'verify-inputs', root, root / 'input_hashes.json')
             (output / (case + '-manifest-cli.log')).write_text(stdout + stderr, encoding='utf-8')
             try:
                 report = json.loads(stdout)
-                outcome['manifest_cli_passed'] = code == 1 and any(x['code'] == manifest_expected for x in report['issues'])
+                outcome['manifest_cli_passed'] = (code == 0 and report['ok'] if expected is None else
+                    code == 1 and any(x['code'] == manifest_expected for x in report['issues']))
             except ValueError:
                 outcome['manifest_cli_passed'] = False
         outcome['recursion_limit_passed'] = sys.getrecursionlimit() == recursion_limit
         outcome['input_unchanged'] = before == snapshot(root)
+        if case in LOCAL_MANIFESTS and case.endswith('directory'):
+            outcome['input_unchanged'] = outcome['input_unchanged'] and (root / 'input_hashes.json').is_dir()
         outcome['passed'] = all(value for key, value in outcome.items() if key.endswith('_passed')) and outcome['input_unchanged']
         if not outcome['passed']:
             (false_positives if expected is None else missed).append(case)
