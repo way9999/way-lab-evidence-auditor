@@ -26,11 +26,11 @@ def snapshot(root: Path) -> dict:
             for folder, _, names in os.walk(root) for name in names}
 
 
-def run_oracle(name: str, output: Path, shard: int) -> dict:
-    """Two disjoint shards per oracle retain every case and independent process state."""
+def run_oracle(name: str, output: Path, shard: int, count: int) -> dict:
+    """Disjoint shards retain every assertion and independent process state."""
     script = Path(__file__).with_name(name + '.py')
     process = subprocess.run([sys.executable, '-S', '-B', str(script), '--output', str(output),
-                              '--shard', str(shard), '2'], capture_output=True, timeout=40)
+                              '--shard', str(shard), str(count)], capture_output=True, timeout=40)
     output.with_suffix('.log').write_bytes(process.stdout + process.stderr)
     if process.returncode:
         raise RuntimeError(f'{name} exited {process.returncode}; see {output.with_suffix(".log")}')
@@ -102,11 +102,12 @@ def run(output: Path) -> dict:
         outcomes.append(dict(case='cli-manifest-' + name, passed=passed, exit_code=result.returncode))
     # Partition independent cases, not their assertions; each process owns its files.
     reports = {}
-    with ThreadPoolExecutor(max_workers=6) as workers:
-        jobs = {(name, shard): workers.submit(run_oracle, name, output / f'{name}-{shard}', shard)
-                for name in ('adversarial', 'byte_oracle', 'provenance_oracle') for shard in range(2)}
-        for name in ('adversarial', 'byte_oracle', 'provenance_oracle'):
-            parts = [jobs[name, shard].result() for shard in range(2)]
+    partitions = {'adversarial': 2, 'byte_oracle': 2, 'provenance_oracle': 4}
+    with ThreadPoolExecutor(max_workers=sum(partitions.values())) as workers:
+        jobs = {(name, shard): workers.submit(run_oracle, name, output / f'{name}-{shard}', shard, count)
+                for name, count in partitions.items() for shard in range(count)}
+        for name, count in partitions.items():
+            parts = [jobs[name, shard].result() for shard in range(count)]
             reports[name] = {key: sum(part[key] for part in parts) for key in ('controls', 'corruptions')}
             for key in ('checks', 'false_positives', 'missed_corruptions'):
                 reports[name][key] = [item for part in parts for item in part[key]]

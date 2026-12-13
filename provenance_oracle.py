@@ -122,30 +122,45 @@ GRAPH_RECIPES = {f'graph-{order}-{topology}-{state}': code
                                      ('omit', 'claim_source_mismatch'), ('extra', 'claim_source_mismatch'),
                                      ('dangling', 'missing_reference'))}
 
+# Identifiers are exact JSON strings, not SQL-coercible numbers or normalized text.
+IDENTITY_PAIRS = {
+    'numeric': ('1', '01'), 'unicode': ('\u00e9', 'e\u0301'),
+    'nul': ('id\0a', 'id\0b'), 'space': ('ID', 'id '),
+}
+IDENTITY_RECIPES = {f'identity-{order}-{family}-{state}': code
+                    for order in ('forward', 'reverse') for family in IDENTITY_PAIRS
+                    for state, code in (('clean', None), ('integer', 'missing_reference'),
+                                        ('boolean', 'missing_reference'), ('null', 'missing_reference'),
+                                        ('object', 'missing_reference'), ('duplicate', 'duplicate_reference'))}
+
 
 def graph_obligations(root: Path):
     """Independent relational projection; compare diagnostic multiplicities per claim."""
-    rows = {name: [json.loads(line) for line in (root / (name + '.jsonl')).read_bytes().splitlines()]
+    rows = {name: [json.loads(line) for line in (root / (name + '.jsonl')).read_bytes().split(b'\n') if line]
             for name in ('sources', 'evidence', 'claims')}
     db = sqlite3.connect(':memory:')
     issues = []
     try:
-        db.executescript('CREATE TABLE s(id TEXT); CREATE TABLE e(id TEXT,source TEXT);'
-                         'CREATE TABLE r(id TEXT); CREATE TABLE d(id TEXT);')
-        db.executemany('INSERT INTO s VALUES(?)', [(r['source_id'],) for r in rows['sources']])
-        db.executemany('INSERT INTO e VALUES(?,?)', [(r['evidence_id'], r['source_id']) for r in rows['evidence']])
+        # BLOB keys preserve JSON string identity, including NUL and Unicode forms.
+        db.executescript('CREATE TABLE s(id BLOB); CREATE TABLE e(id BLOB,source BLOB);'
+                         'CREATE TABLE r(id BLOB); CREATE TABLE d(id BLOB);')
+        db.executemany('INSERT INTO s VALUES(?)', [(encode(r['source_id']),) for r in rows['sources']])
+        db.executemany('INSERT INTO e VALUES(?,?)', [(encode(r['evidence_id']), encode(r['source_id']))
+                                                  for r in rows['evidence']])
         for line, claim in enumerate(rows['claims'], 1):
             db.execute('DELETE FROM r'); db.execute('DELETE FROM d')
             location = f'claims.jsonl:{line}'
             for table, known, values in (('r', 'e', claim['evidence_ids']), ('d', 's', claim['source_ids'])):
-                db.executemany(f'INSERT INTO {table} VALUES(?)', [(v,) for v in values])
+                strings = [v for v in values if isinstance(v, str)]
+                issues.extend([('missing_reference', location)] * (len(values) - len(strings)))
+                db.executemany(f'INSERT INTO {table} VALUES(?)', [(encode(v),) for v in strings])
                 missing = db.execute(f'SELECT count(*) FROM {table} x LEFT JOIN {known} k ON x.id=k.id WHERE k.id IS NULL').fetchone()[0]
                 duplicate = db.execute(f'SELECT coalesce(sum(n-1),0) FROM (SELECT count(*) n FROM {table} GROUP BY id)').fetchone()[0]
                 issues.extend([('missing_reference', location)] * missing)
                 issues.extend([('duplicate_reference', location)] * duplicate)
             difference = db.execute('SELECT source FROM r JOIN e ON r.id=e.id EXCEPT SELECT id FROM d').fetchall()
             reverse = db.execute('SELECT id FROM d EXCEPT SELECT source FROM r JOIN e ON r.id=e.id').fetchall()
-            if difference or reverse:
+            if all(isinstance(v, str) for v in claim['source_ids']) and (difference or reverse):
                 issues.append(('claim_source_mismatch', location))
     finally:
         db.close()
@@ -327,6 +342,25 @@ def build(root: Path, recipe: str, token: str):
             repeated['quote'] = '' if kind == 'quote' else '{}'
         evidence_rows.insert(0 if order == 'first' else len(evidence_rows), repeated)
         claim['evidence_ids'] = [row['evidence_id'] for row in evidence_rows]
+    elif recipe in IDENTITY_RECIPES:
+        _, order, family, state = recipe.split('-')
+        first, second = IDENTITY_PAIRS[family]
+        sources[0]['source_id'], sources[1]['source_id'] = first, second
+        evidence.update(evidence_id=first, source_id=first)
+        evidence_rows.append(dict(evidence, evidence_id=second, source_id=second,
+                                  local_path='derived/projects/beta/README.md'))
+        claim.update(evidence_ids=[first, second], source_ids=[first, second])
+        claim_rows = [dict(claim_id='anchor', evidence_ids=[second], source_ids=[second]), claim]
+        if state == 'duplicate':
+            claim['evidence_ids'] += [first, first]
+            claim['source_ids'] += [second, second]
+        elif state != 'clean':
+            value = {'integer': 1, 'boolean': True, 'null': None, 'object': {'id': first}}[state]
+            claim['evidence_ids'].append(value)
+            claim['source_ids'].append(value)
+        if order == 'reverse':
+            sources.reverse(); evidence_rows.reverse(); claim_rows.reverse()
+            claim['evidence_ids'].reverse(); claim['source_ids'].reverse()
     elif recipe in GRAPH_RECIPES:
         _, order, topology, state = recipe.split('-', 3)
         sources.append(dict(sources[1], source_id='gamma'))
@@ -448,7 +482,8 @@ def run(output: Path, shard: tuple[int, int] = (0, 1)):
         token = ''.join(rng.choice('abcXYZ019') for _ in range(16))
         recipes = {**RECIPES, **CAPTURE_RECIPES, **WEB_RECIPES, **METADATA_RECIPES,
                    **SHARED_RECIPES, **MANIFEST_RECIPES, **SHARED_MANIFEST_RECIPES,
-                   **REFERENCED_FILE_RECIPES, **REPEATED_RECIPES, **GRAPH_RECIPES} if group == 0 else RECIPES
+                   **REFERENCED_FILE_RECIPES, **REPEATED_RECIPES, **GRAPH_RECIPES,
+                   **IDENTITY_RECIPES} if group == 0 else RECIPES
         for recipe, expected in recipes.items():
             selected = index % shard[1] == shard[0]
             index += 1
@@ -530,7 +565,7 @@ def run(output: Path, shard: tuple[int, int] = (0, 1)):
                 passed = (passed and actual_issues == expected_issues
                           and report['counts'][verified] == (2 if state == 'clean' else 1)
                           and report['counts'][other] == 0 and report['counts']['evidence'] == 2)
-            if recipe in GRAPH_RECIPES:
+            if recipe in GRAPH_RECIPES or recipe in IDENTITY_RECIPES:
                 actual_issues = sorted((issue['code'], issue['location']) for issue in report['issues'])
                 passed = (passed and actual_issues == graph_obligations(root)
                           and report['counts']['verified_quotes'] == 2
