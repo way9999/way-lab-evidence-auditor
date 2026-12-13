@@ -105,6 +105,14 @@ REFERENCED_FILE_RECIPES = {f'referenced-{order}-{spelling}-{state}': code
                            for state, code in (('clean', None), ('raw', 'missing_file'),
                                                ('local', 'missing_file'), ('both', 'missing_file'))}
 
+# Capture binding may be cached; each evidence row still owns its quote/projection.
+REPEATED_RECIPES = {f'repeated-{order}-{kind}-{spelling}-{state}': code
+                    for order in ('first', 'last') for kind in ('quote', 'metadata')
+                    for spelling in ('plain', 'alias')
+                    for state, code in (('clean', None),
+                                        ('altered', 'quote_mismatch' if kind == 'quote' else 'data_point_mismatch'),
+                                        ('empty', 'invalid_quote' if kind == 'quote' else 'invalid_data_point'))}
+
 
 def encode(value):
     return json.dumps(value, ensure_ascii=True, separators=(',', ':')).encode() + b'\n'
@@ -259,6 +267,27 @@ def build(root: Path, recipe: str, token: str):
             del evidence['line']
         elif recipe == 'metadata-bool-line':
             evidence['line'] = False
+    elif recipe in REPEATED_RECIPES:
+        _, order, kind, spelling, state = recipe.split('-')
+        if kind == 'metadata':
+            local = 'raw/projects/alpha/metadata.json'
+            projection = dict(archived=False, full_name='synthetic/alpha', id=17, license_spdx_api='MIT')
+            files[local] = encode({'response': dict(archived=False, full_name='synthetic/alpha',
+                                                   id=17, license={'spdx_id': 'MIT'})})
+            sources[0].update(raw_file=local, sha256=hashlib.sha256(files[local]).hexdigest())
+            del sources[0]['git_blob_sha']
+            evidence.update(evidence_type='data_point', local_path=local,
+                            locator='GitHub repository metadata', line=None, quote=encode(projection).decode())
+        repeated = dict(evidence, evidence_id='repeated-excerpt')
+        if spelling == 'alias':
+            repeated['local_path'] = './' + repeated['local_path'].replace('/', '//', 1)
+        if state == 'altered':
+            repeated['quote'] = ('Absent exact excerpt.' if kind == 'quote' else
+                                 encode(dict(projection, id=18)).decode())
+        elif state == 'empty':
+            repeated['quote'] = '' if kind == 'quote' else '{}'
+        evidence_rows.insert(0 if order == 'first' else len(evidence_rows), repeated)
+        claim['evidence_ids'] = [row['evidence_id'] for row in evidence_rows]
     elif recipe in REFERENCED_FILE_RECIPES:
         _, order, spelling, state = recipe.split('-')
         raw, local = sources[0]['raw_file'], evidence['local_path']
@@ -355,7 +384,7 @@ def run(output: Path, shard: tuple[int, int] = (0, 1)):
         token = ''.join(rng.choice('abcXYZ019') for _ in range(16))
         recipes = {**RECIPES, **CAPTURE_RECIPES, **WEB_RECIPES, **METADATA_RECIPES,
                    **SHARED_RECIPES, **MANIFEST_RECIPES, **SHARED_MANIFEST_RECIPES,
-                   **REFERENCED_FILE_RECIPES} if group == 0 else RECIPES
+                   **REFERENCED_FILE_RECIPES, **REPEATED_RECIPES} if group == 0 else RECIPES
         for recipe, expected in recipes.items():
             selected = index % shard[1] == shard[0]
             index += 1
@@ -427,6 +456,16 @@ def run(output: Path, shard: tuple[int, int] = (0, 1)):
                           and report['counts']['verified_quotes'] == (0 if local in absent else 2)
                           and verify_code == (0 if state == 'clean' else 1)
                           and json.loads(verify_stdout) == explicit)
+            if recipe in REPEATED_RECIPES:
+                _, order, kind, spelling, state = recipe.split('-')
+                expected_issues = [] if expected is None else [dict(
+                    code=expected, location='evidence.jsonl:' + ('1' if order == 'first' else '2'))]
+                actual_issues = [dict(code=issue['code'], location=issue['location']) for issue in report['issues']]
+                verified = 'verified_quotes' if kind == 'quote' else 'verified_data_points'
+                other = 'verified_data_points' if kind == 'quote' else 'verified_quotes'
+                passed = (passed and actual_issues == expected_issues
+                          and report['counts'][verified] == (2 if state == 'clean' else 1)
+                          and report['counts'][other] == 0 and report['counts']['evidence'] == 2)
             baseline_detected = None
             if recipe == 'coordinated-rewrite':
                 manifest = output / (name + '-trusted.json')
