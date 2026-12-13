@@ -146,6 +146,15 @@ NODE_RECIPES = {f'node-{order}-{table}-{state}': None if state == 'clean' else '
                 for order in ('forward', 'reverse') for table in ('sources', 'evidence', 'claims')
                 for state in ('clean', *NODE_VALUES)}
 
+# Reference containers are validated before relational edges are materialized.
+CONTAINER_VALUES = {'missing': None, 'null': None, 'string': 'excerpt', 'integer': 1,
+                    'boolean': True, 'object': {'id': 'excerpt'}, 'empty': []}
+CONTAINER_RECIPES = {f'container-{order}-{field}-{state}': code
+                     for order in ('forward', 'reverse') for field in ('evidence', 'source')
+                     for state, code in (('clean', None),
+                                         *((state, 'invalid_claim_references') for state in CONTAINER_VALUES),
+                                         ('mixed', 'missing_reference'), ('duplicate', 'duplicate_reference'))}
+
 
 def graph_obligations(root: Path):
     """Independent relational projection; compare diagnostic multiplicities per claim."""
@@ -182,7 +191,11 @@ def graph_obligations(root: Path):
         for line, claim in enumerate(rows['claims'], 1):
             db.execute('DELETE FROM r'); db.execute('DELETE FROM d')
             location = f'claims.jsonl:{line}'
-            for table, known, values in (('r', 'e', claim['evidence_ids']), ('d', 's', claim['source_ids'])):
+            for table, known, field in (('r', 'e', 'evidence_ids'), ('d', 's', 'source_ids')):
+                values = claim.get(field)
+                if not isinstance(values, list) or not values:
+                    issues.append(('invalid_claim_references', location))
+                    continue
                 strings = [v for v in values if isinstance(v, str)]
                 issues.extend([('missing_reference', location)] * (len(values) - len(strings)))
                 db.executemany(f'INSERT INTO {table} VALUES(?)', [(encode(v),) for v in strings])
@@ -192,7 +205,8 @@ def graph_obligations(root: Path):
                 issues.extend([('duplicate_reference', location)] * duplicate)
             difference = db.execute('SELECT source FROM r JOIN e ON r.id=e.id WHERE source IS NOT NULL EXCEPT SELECT id FROM d').fetchall()
             reverse = db.execute('SELECT id FROM d EXCEPT SELECT source FROM r JOIN e ON r.id=e.id').fetchall()
-            if all(isinstance(v, str) for v in claim['source_ids']) and (difference or reverse):
+            declared = claim.get('source_ids')
+            if isinstance(declared, list) and all(isinstance(v, str) for v in declared) and (difference or reverse):
                 issues.append(('claim_source_mismatch', location))
     finally:
         db.close()
@@ -374,6 +388,26 @@ def build(root: Path, recipe: str, token: str):
             repeated['quote'] = '' if kind == 'quote' else '{}'
         evidence_rows.insert(0 if order == 'first' else len(evidence_rows), repeated)
         claim['evidence_ids'] = [row['evidence_id'] for row in evidence_rows]
+    elif recipe in CONTAINER_RECIPES:
+        _, order, field, state = recipe.split('-')
+        evidence_rows.append(dict(evidence, evidence_id='second', source_id='beta',
+                                  local_path='derived/projects/beta/README.md'))
+        claim_rows.append(dict(claim_id='anchor', evidence_ids=['second'], source_ids=['beta']))
+        key = field + '_ids'
+        if state == 'missing':
+            del claim[key]
+        elif state in CONTAINER_VALUES:
+            claim[key] = CONTAINER_VALUES[state]
+        elif state == 'mixed':
+            claim[key] = [claim[key][0], 1, claim[key][0]]
+        elif state == 'duplicate':
+            claim[key] *= 3
+        if order == 'reverse':
+            sources.reverse(); evidence_rows.reverse(); claim_rows.reverse()
+            for row in claim_rows:
+                for name in ('evidence_ids', 'source_ids'):
+                    if isinstance(row.get(name), list):
+                        row[name].reverse()
     elif recipe in NODE_RECIPES:
         _, order, table, state = recipe.split('-')
         sources[0]['source_id'] = 'shared'
@@ -560,7 +594,8 @@ def run(output: Path, shard: tuple[int, int] = (0, 1)):
         recipes = {**RECIPES, **CAPTURE_RECIPES, **WEB_RECIPES, **METADATA_RECIPES,
                    **SHARED_RECIPES, **MANIFEST_RECIPES, **SHARED_MANIFEST_RECIPES,
                    **REFERENCED_FILE_RECIPES, **REPEATED_RECIPES, **GRAPH_RECIPES,
-                   **IDENTITY_RECIPES, **TABLE_RECIPES, **NODE_RECIPES} if group == 0 else RECIPES
+                   **IDENTITY_RECIPES, **TABLE_RECIPES, **NODE_RECIPES,
+                   **CONTAINER_RECIPES} if group == 0 else RECIPES
         for recipe, expected in recipes.items():
             selected = index % shard[1] == shard[0]
             index += 1
@@ -642,7 +677,7 @@ def run(output: Path, shard: tuple[int, int] = (0, 1)):
                 passed = (passed and actual_issues == expected_issues
                           and report['counts'][verified] == (2 if state == 'clean' else 1)
                           and report['counts'][other] == 0 and report['counts']['evidence'] == 2)
-            if recipe in GRAPH_RECIPES or recipe in IDENTITY_RECIPES:
+            if recipe in GRAPH_RECIPES or recipe in IDENTITY_RECIPES or recipe in CONTAINER_RECIPES:
                 actual_issues = sorted((issue['code'], issue['location']) for issue in report['issues'])
                 passed = (passed and actual_issues == graph_obligations(root)
                           and report['counts']['verified_quotes'] == 2
